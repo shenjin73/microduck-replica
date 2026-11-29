@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 from contextlib import contextmanager
 from pad_mapping import PAD_MAPPING
+from command_catalog import EXPANDED_EXACT
 
 UPDATE_MARKER=Path('/run/microduck-updater/installing')
 NATIVE_JOURNAL='/var/lib/microduck-helper/native-update/journal.json'
@@ -114,9 +115,12 @@ def motion_lease(marker=UPDATE_MARKER,lock=None):
 # 直接就是这里的键，页面拿去查 CMD_CN 显示中文。
 SKILL_COMMANDS = {'roulade': 'roulade', 'ground_pick': 'ground_pick'}   # robot.do {skill}
 SOUND_COMMANDS = {'chirp': 'chirp', 'greet': 'greet'}                   # robot.sound {tag}
-HEAD_COMMANDS = ('nod', 'shake', 'tilt')                                # robot.head 通知
+HEAD_COMMANDS = ('nod', 'shake', 'tilt', 'head_up', 'look_left', 'look_right')  # robot.head 通知
+CONTINUOUS_COMMANDS = ('forward', 'backward')
+TURN_COMMANDS = ('turn_left', 'turn_right')
 ALL_COMMANDS = ('sit', 'stand', 'walk', 'stop', 'roulade', 'ground_pick',
-                'chirp', 'greet', 'nod', 'shake', 'tilt')
+                'chirp', 'chirp_twice', 'greet', 'nod', 'shake', 'tilt', 'head_up', 'mouth_open',
+                'look_left', 'look_right', 'forward', 'backward', 'turn_left', 'turn_right')
 
 # 用户在 Studio「模型」页上传的裸 ONNX：指令名 → robotd 技能名（custom_xxxxxxxx）。
 # 模型库就在本机的 state 目录；读不到就当没有，别让语音整条挂掉。
@@ -163,7 +167,18 @@ HEAD_TICK_S = 0.04                       # 25 Hz，跟 pad_combo.TICK_S 一样
 NOD_AMP, NOD_PERIOD_S, NOD_TIMES = 0.5, 0.7, 2
 SHAKE_AMP, SHAKE_PERIOD_S, SHAKE_TIMES = 0.6, 0.8, 2
 TILT_AMP, TILT_S, TILT_RAMP_S = 0.4, 1.2, 0.25
+HEAD_UP_AMP, HEAD_UP_S, HEAD_UP_RAMP_S = -0.35, 1.4, 0.25
+LOOK_YAW_AMP, LOOK_S, LOOK_RAMP_S = 0.6, 1.2, 0.25
+MOUTH_OPEN_S = 0.9
 HEAD_ZERO = {'neck_pitch': 0.0, 'head_pitch': 0.0, 'head_yaw': 0.0, 'head_roll': 0.0}
+MOVE_TICK_S = 0.1
+TURN_S = 1.0
+MOVE_PARAMS = {
+    'forward': {'vx': 0.30, 'vy': 0.0, 'vyaw': 0.0},
+    'backward': {'vx': -0.30, 'vy': 0.0, 'vyaw': 0.0},
+    'turn_left': {'vx': 0.0, 'vy': 0.0, 'vyaw': 1.50},
+    'turn_right': {'vx': 0.0, 'vy': 0.0, 'vyaw': -1.50},
+}
 
 # robot.enable 只是收下「启动策略」的请求：fork robotd 的原话是 "the policy starts when it is ready"，
 # 真正的启动在控制循环里做。刚站起来时 IMU 还在收敛，home_start_guard 会连续拒几次
@@ -203,6 +218,10 @@ def head_seconds(command):
         return SHAKE_PERIOD_S * SHAKE_TIMES
     if command == 'tilt':
         return TILT_S
+    if command == 'head_up':
+        return HEAD_UP_S
+    if command in ('look_left', 'look_right'):
+        return LOOK_S
     return 0.0
 
 
@@ -219,33 +238,24 @@ def head_frame(command, t):
         ramp = min(TILT_RAMP_S, total / 3)
         k = min(1.0, t / ramp) if t < total - ramp else max(0.0, (total - t) / ramp)
         return {'neck_pitch': 0.0, 'head_pitch': 0.0, 'head_yaw': 0.0, 'head_roll': TILT_AMP * k}
+    if command == 'head_up':
+        total = HEAD_UP_S
+        ramp = min(HEAD_UP_RAMP_S, total / 3)
+        k = min(1.0, t / ramp) if t < total - ramp else max(0.0, (total - t) / ramp)
+        return {'neck_pitch': 0.0, 'head_pitch': HEAD_UP_AMP * k, 'head_yaw': 0.0, 'head_roll': 0.0}
+    if command in ('look_left', 'look_right'):
+        total = LOOK_S
+        ramp = min(LOOK_RAMP_S, total / 3)
+        k = min(1.0, t / ramp) if t < total - ramp else max(0.0, (total - t) / ramp)
+        sign = 1.0 if command == 'look_left' else -1.0
+        return {'neck_pitch': 0.0, 'head_pitch': 0.0, 'head_yaw': LOOK_YAW_AMP * sign * k, 'head_roll': 0.0}
     return None
 
 
 # 同一句「站起来」实测有时只有 0.54，动作仍要求整段匹配。
 MIN_CONFIDENCE = 0.50
 
-EXACT = {
-    '坐下': 'sit', '坐下来': 'sit', '坐': 'sit',
-    '站起来': 'stand', '站起': 'stand', '起立': 'stand', '起来': 'stand', '站': 'stand',
-    # 识别步进口令，给出换用手机或手柄的提示；板载语音没有方向盘租约。
-    '走一小步': 'walk', '走一步': 'walk', '向前走': 'walk', '往前走': 'walk', '走': 'walk',
-    '停': 'stop', '停下': 'stop', '停下来': 'stop', '停住': 'stop', '站住': 'stop', '停步': 'stop',
-    # 技能：robot.do {skill}。要站好、策略在跑才做（手柄页的规矩），做不成会原样报理由
-    '前滚翻': 'roulade', '翻跟头': 'roulade', '翻个跟头': 'roulade', '打个滚': 'roulade',
-    '滚一个': 'roulade', '前翻': 'roulade', '滚翻': 'roulade', '翻身': 'roulade', '打滚': 'roulade',
-    '低头捡东西': 'ground_pick', '捡东西': 'ground_pick', '低头捡': 'ground_pick',
-    '捡个东西': 'ground_pick', '捡一下东西': 'ground_pick', '低头': 'ground_pick',
-    # 叫一声：robot.sound {tag}。不动关节，卸力时也能叫（robotd main.rs:4300-4307）
-    # 「叫一下」会被「一下」剥成「叫」，所以单字也要认
-    '叫一声': 'chirp', '叫一下': 'chirp', '叫叫': 'chirp', '嘎一声': 'chirp',
-    '嘎一下': 'chirp', '叫唤': 'chirp', '叫': 'chirp',
-    '打招呼': 'greet', '打个招呼': 'greet', '问好': 'greet', '问个好': 'greet',
-    # 点头 / 摇头 / 歪头：robot.head 通知，按顺序发完再回正（头是锁存的，不回正就一直歪着）
-    '点头': 'nod', '点点头': 'nod', '点一下头': 'nod', '点个头': 'nod',
-    '摇头': 'shake', '摇摇头': 'shake', '摇一下头': 'shake', '摇个头': 'shake',
-    '歪头': 'tilt', '歪歪头': 'tilt', '歪一下头': 'tilt', '歪个头': 'tilt', '歪脑袋': 'tilt',
-}
+EXACT = EXPANDED_EXACT
 
 NEGATIVE_WORDS = ('不', '别', '甭', '勿')
 # 「复读 坐下」「他说 站起来」是把指令当话转述，不是在命令
@@ -378,16 +388,29 @@ class RobotClient:
             return data
 
 
+class _MotionSession:
+    def __init__(self, command):
+        self.command = command
+        self.cancel = threading.Event()
+        self.started = threading.Event()
+        self.stopped = threading.Event()
+        self.error = None
+        self.thread = None
+
+
 class PostureCommands:
-    """语音能做的一切：坐 / 站 / 走一小步 / 停 / 前滚翻 / 低头捡 / 叫一声 / 打招呼 / 点头 / 摇头 / 歪头。
+    """语音动作的统一执行器。持续移动与识别线程分离，新命令先停止旧移动。
 
     类名沿用旧名字，避免动 import 和既有测试。
     """
     def __init__(self, robot, timeout=5, sleep=time.sleep,guard=updates_allowed,lease=motion_lease,
-                 clock=time.monotonic):
+                 clock=time.monotonic, sound_gap=0.55):
         self.robot, self.timeout, self.sleep = robot, timeout, sleep
         self.guard,self.lease=guard,lease
         self.clock=clock
+        self.sound_gap = sound_gap
+        self._motion_lock = threading.Lock()
+        self._motion = None
 
     def state(self):
         policies = self.robot.call('robot.policies')
@@ -481,7 +504,122 @@ class PostureCommands:
             except OSError:
                 pass
 
+    def active_command(self):
+        with self._motion_lock:
+            session = self._motion
+        return session.command if session is not None and not session.stopped.is_set() else None
+
+    def cancel(self):
+        with self._motion_lock:
+            session = self._motion
+        if session is not None:
+            session.cancel.set()
+
+    def close(self):
+        self._stop_continuous()
+
+    def _stop_continuous(self):
+        with self._motion_lock:
+            session, self._motion = self._motion, None
+        if session is None:
+            return True
+        session.cancel.set()
+        stopped = session.stopped.wait(4)
+        if not stopped:
+            try:
+                self.robot.call('robot.stop')
+            except (OSError, RuntimeError):
+                pass
+            stopped = session.stopped.wait(1)
+        return stopped
+
+    def _continuous_worker(self, session, params):
+        next_state = self.clock()
+        try:
+            while not session.cancel.is_set():
+                if not self.guard():
+                    break
+                self.robot.notify('robot.move', params)
+                session.started.set()
+                now = self.clock()
+                if now >= next_state:
+                    policies, bus = self.state()
+                    torque = bus.get('native', {}).get('torque_state_confirmed') is True
+                    homed = policies.get('homed') is True or bus.get('homed') is True
+                    if (not torque or not homed or policies['sitting']
+                            or bus.get('policy_enabled') is not True):
+                        raise RuntimeError('motion state is no longer safe')
+                    next_state = now + 0.5
+                session.cancel.wait(MOVE_TICK_S)
+        except (OSError, ValueError, RuntimeError) as error:
+            session.error = str(error)
+        finally:
+            try:
+                self.robot.call('robot.stop')
+            except (OSError, RuntimeError):
+                pass
+            session.started.set()
+            session.stopped.set()
+
+    def _start_continuous(self, command):
+        session = _MotionSession(command)
+        session.thread = threading.Thread(target=self._continuous_worker,
+                                          args=(session, dict(MOVE_PARAMS[command])),
+                                          name='voice-' + command, daemon=True)
+        with self._motion_lock:
+            self._motion = session
+        session.thread.start()
+        session.started.wait(2)
+        if session.stopped.is_set():
+            return {'accepted': False, 'reason': session.error or 'motion failed to start'}
+        return {'accepted': True, 'continuous': command}
+
+    def _play_mouth(self, allowed):
+        start = self.clock()
+        try:
+            while allowed():
+                elapsed = self.clock() - start
+                if elapsed >= MOUTH_OPEN_S:
+                    return {'accepted': True, 'mouth': 'open'}
+                self.robot.notify('robot.mouth', {'open': 1.0})
+                self.sleep(min(HEAD_TICK_S, max(0, MOUTH_OPEN_S - elapsed)))
+            return {'accepted': False, 'reason': 'cancelled'}
+        finally:
+            try:
+                self.robot.notify('robot.mouth', {'open': 0.0})
+            except OSError:
+                pass
+
+    def _play_turn(self, command, allowed):
+        start = self.clock()
+        try:
+            while allowed():
+                elapsed = self.clock() - start
+                if elapsed >= TURN_S:
+                    return {'accepted': True, 'turn': command}
+                self.robot.notify('robot.move', dict(MOVE_PARAMS[command]))
+                self.sleep(min(MOVE_TICK_S, max(0, TURN_S - elapsed)))
+            return {'accepted': False, 'reason': 'cancelled'}
+        finally:
+            try:
+                self.robot.call('robot.stop')
+            except (OSError, RuntimeError):
+                pass
+
     def execute(self, command, allowed=lambda: True):
+        if command == 'stop':
+            self.cancel()
+            try:
+                result = self.robot.call('robot.stop')
+                if result.get('accepted') is not True:
+                    raise RuntimeError(str(result.get('reason', 'robot.stop was refused')))
+                return {'accepted': True, 'changed': True, 'stopped': True}
+            except (OSError, RuntimeError) as error:
+                return {'accepted': False, 'reason': str(error)}
+        if command in CONTINUOUS_COMMANDS and self.active_command() == command and self.guard():
+            return {'accepted': True, 'changed': False, 'continuous': command}
+        if not self._stop_continuous():
+            return {'accepted': False, 'reason': 'previous motion did not stop'}
         if command == 'walk':
             return {'accepted': False, 'reason': '板载语音不能控制步进，请用手机麦克风或手柄。'}
         try:
@@ -510,11 +648,30 @@ class PostureCommands:
                 if result.get('accepted') is not True:
                     raise RuntimeError(str(result.get('reason', method + ' was refused')))
 
+            if command == 'chirp_twice':
+                for index in range(2):
+                    request('robot.sound', {'tag': 'chirp'})
+                    if index == 0:
+                        self.sleep(self.sound_gap)
+                return {'accepted': True, 'sound': 'chirp', 'count': 2, 'quiet': True}
+
             # 叫一声 / 打招呼：robot.sound 不动关节，卸力着也能叫（robotd main.rs:4300-4307）。
             # 标 quiet：做完不再补一声「收到了」的提示音，不然叫一声会连着响两下。
             if command in SOUND_COMMANDS:
                 request('robot.sound', {'tag': SOUND_COMMANDS[command]})
                 return {'accepted': True, 'sound': SOUND_COMMANDS[command], 'quiet': True}
+
+            if command == 'mouth_open':
+                self._require_driving(policies, bus, request, allowed)
+                return self._play_mouth(allowed)
+
+            if command in CONTINUOUS_COMMANDS:
+                self._require_driving(policies, bus, request, allowed)
+                return self._start_continuous(command)
+
+            if command in TURN_COMMANDS:
+                self._require_driving(policies, bus, request, allowed)
+                return self._play_turn(command, allowed)
 
             # 技能（前滚翻 / 低头捡东西）：跟手柄页的技能按钮一个规矩，站好、策略在跑才做
             if command in SKILL_COMMANDS:

@@ -10,6 +10,7 @@ import threading
 import time
 
 from voice_commands import parse_commands,updates_allowed
+from command_catalog import grammar_phrases
 
 LOG = logging.getLogger('duck-echo')
 
@@ -26,7 +27,7 @@ COMMAND_GRAMMAR = [
     # 「鸭鸭」：手机中控约定的唤醒词。写成「鸭 鸭」是因为词表里是单字「鸭」，
     # 成词的话下面按 model.vosk_model_find_word 过滤时会自己掉出去，不会让整个语法失败
     '鸭 鸭 坐下', '鸭 鸭 站起来', '鸭 鸭 走 一小步', '鸭 鸭 停', '鸭 鸭 停 下',
-    # 仍识别「走一小步」以提示改用手机或手柄。明确的停下口令由板载执行。
+    # 保留旧「走一小步」提示；持续前进/后退和短转向由新命令目录补充。
     '走 一小步', '走 一步', '往 前 走', '往 前 走 一步', '停', '停 下', '停 下来',
     '不要 坐下', '不要 站起来', '不要 起来', '不要 起立',
     '别 坐下', '别 站起来', '别 起来', '别 起立',
@@ -67,6 +68,8 @@ def _grammar_entries(phrases):
 
 COMMAND_GRAMMAR += [entry for phrases in ACTION_PHRASES.values()
                     for entry in _grammar_entries(phrases)]
+MOBILE_COMMAND_GRAMMAR = list(COMMAND_GRAMMAR)
+COMMAND_GRAMMAR = list(dict.fromkeys([*COMMAND_GRAMMAR, *grammar_phrases()]))
 
 
 class MandarinRecognizer:
@@ -193,6 +196,9 @@ class VoiceControl:
         with self.condition:
             self.generation += 1
             self.queue.clear()
+        cancel_motion = getattr(self.executor, 'cancel', None)
+        if callable(cancel_motion):
+            cancel_motion()
 
     def valid(self, job):
         with self.condition:
@@ -269,9 +275,11 @@ class VoiceControl:
                         self.idle.set()
 
     def close(self):
+        self.cancel()
         with self.condition:
             self.closed = True
-            self.generation += 1
-            self.queue.clear()
             self.condition.notify_all()
         self.thread.join(timeout=2)
+        close_motion = getattr(self.executor, 'close', None)
+        if callable(close_motion):
+            close_motion()

@@ -20,6 +20,10 @@ class FakeRecognizer:
 class FakeExecutor:
     def __init__(self):
         self.commands = []
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
 
     def execute(self, command, allowed):
         if allowed():
@@ -113,6 +117,11 @@ class SpeechTests(unittest.TestCase):
             self.assertEqual(self.executor.commands, [])
             self.assertEqual(self.echoed, [b'pcm'])
             control.close()
+
+    def test_cancel_also_cancels_background_motion_executor(self):
+        control = self.make()
+        control.cancel()
+        self.assertTrue(self.executor.cancelled)
 
     def test_new_press_cancels_result_still_being_recognized(self):
         entered, release = threading.Event(), threading.Event()

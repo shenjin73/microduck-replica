@@ -2,6 +2,7 @@ import json
 import unittest
 import os
 import tempfile
+import time
 from pathlib import Path
 
 import voice_commands as voice
@@ -79,7 +80,7 @@ class ParserTests(unittest.TestCase):
 
     def test_walk_and_stop_are_exact_and_negation_still_wins(self):
         self.assertEqual(voice.parse_command('走一小步', 0.95), 'walk')
-        self.assertEqual(voice.parse_command('往前走', 0.95), 'walk')
+        self.assertEqual(voice.parse_command('往前走', 0.95), 'forward')
         self.assertEqual(voice.parse_command('停下来', 0.95), 'stop')
         for text in ['不要走', '别走', '走不走', '走过去再说']:
             self.assertIsNone(voice.parse_command(text, 1.0), text)
@@ -109,6 +110,27 @@ class ParserTests(unittest.TestCase):
 
     def test_unrelated_speech_about_the_new_actions_is_not_a_command(self):
         for text in ['点头再摇头', '叫一声然后坐下', '前滚翻好不好', '它的头歪了']:
+            self.assertIsNone(voice.parse_command(text, 1.0), text)
+
+    def test_shared_templates_cover_all_new_commands(self):
+        cases = {
+            '先停一停': 'stop', '请停一下': 'stop', '麻烦停止下来吧': 'stop',
+            '座': 'sit', '请坐下': 'sit', '请起立': 'stand',
+            '请向前走': 'forward', '继续往前走': 'forward', '走': 'forward',
+            '先往后走': 'backward', '请向后退': 'backward', '退': 'backward',
+            '坐': 'sit', '站': 'stand', '起': 'stand', '抬': 'head_up', '张': 'mouth_open',
+            '请先向左转一下': 'turn_left', '原地右转弯': 'turn_right',
+            '麻烦你把头抬起来': 'head_up', '请抬一下头': 'head_up',
+            '看左边': 'look_left', '向右看': 'look_right',
+            '张嘴': 'mouth_open', '请张开嘴巴': 'mouth_open',
+            '请嘎一下': 'chirp', '连续叫两声': 'chirp_twice', '麻烦你叫两次': 'chirp_twice',
+        }
+        for text, want in cases.items():
+            self.assertEqual(voice.parse_command(text, 0.95), want, text)
+
+    def test_templates_still_reject_negation_sequences_and_guesses(self):
+        for text in ['不要停一停', '别向前走', '先停一停再前进', '叫两声然后坐下',
+                     '他说叫两声', '往前冲', '挺一挺']:
             self.assertIsNone(voice.parse_command(text, 1.0), text)
 
 
@@ -247,6 +269,108 @@ class ShortStepTests(unittest.TestCase):
         robot = FakeRobot()
         self.assertTrue(voice.PostureCommands(robot).execute('stop')['accepted'])
         self.assertEqual(robot.mutations(), [('robot.stop', {})])
+
+
+class ContinuousMovementTests(unittest.TestCase):
+    def make(self, robot=None, **kwargs):
+        motion = voice.PostureCommands(robot or FakeRobot(), **kwargs)
+        self.addCleanup(motion.close)
+        return motion
+
+    def test_continuous_motion_does_not_expire_with_recognition_result(self):
+        motion = self.make()
+        valid = [True]
+        self.assertTrue(motion.execute('forward', allowed=lambda: valid[0])['accepted'])
+        valid[0] = False
+        time.sleep(0.15)
+        self.assertEqual(motion.active_command(), 'forward')
+        self.assertTrue(motion.close() is None)
+        self.assertIsNone(motion.active_command())
+        self.assertIn(('robot.stop', {}), motion.robot.mutations())
+
+    def test_new_direction_stops_old_motion_and_same_direction_is_idempotent(self):
+        motion = self.make()
+        self.assertTrue(motion.execute('forward')['accepted'])
+        first = motion._motion
+        self.assertTrue(motion.execute('forward')['changed'] is False)
+        self.assertIs(motion._motion, first)
+        self.assertTrue(motion.execute('backward')['accepted'])
+        self.assertEqual(motion.active_command(), 'backward')
+        moves = [params for method, params in motion.robot.mutations() if method == 'robot.move']
+        self.assertIn(voice.MOVE_PARAMS['forward'], moves)
+        self.assertIn(voice.MOVE_PARAMS['backward'], moves)
+        self.assertIn(('robot.stop', {}), motion.robot.mutations())
+
+    def test_any_new_command_stops_continuous_motion_first(self):
+        motion = self.make()
+        motion.execute('forward')
+        self.assertTrue(motion.execute('chirp')['accepted'])
+        self.assertIsNone(motion.active_command())
+        methods = [method for method, _ in motion.robot.mutations()]
+        self.assertLess(methods.index('robot.stop'), methods.index('robot.sound'))
+
+    def test_cancel_stops_background_motion(self):
+        motion = self.make()
+        motion.execute('forward')
+        motion.cancel()
+        self.assertTrue(motion._stop_continuous())
+        self.assertIsNone(motion.active_command())
+        self.assertIn(('robot.stop', {}), motion.robot.mutations())
+
+    def test_stop_does_not_require_upright_homed_state(self):
+        robot = FakeRobot(sitting=True, torque=False, homed=False, enabled=False)
+        motion = self.make(robot)
+        self.assertTrue(motion.execute('stop')['accepted'])
+        self.assertEqual(robot.mutations(), [('robot.stop', {})])
+
+    def test_turns_are_bounded_and_end_with_robot_stop(self):
+        for command, sign in (('turn_left', 1), ('turn_right', -1)):
+            robot = FakeRobot()
+            _, sleep, clock = fake_clock()
+            motion = self.make(robot, sleep=sleep, clock=clock)
+            self.assertTrue(motion.execute(command)['accepted'])
+            moves = [params for method, params in robot.mutations() if method == 'robot.move']
+            self.assertTrue(moves)
+            self.assertEqual(moves[-1]['vyaw'] * sign, 1.5)
+            self.assertEqual(robot.mutations()[-1], ('robot.stop', {}))
+
+    def test_chirp_twice_plays_exactly_two_separated_sounds(self):
+        robot = FakeRobot()
+        sleeps = []
+        motion = self.make(robot, sleep=sleeps.append, sound_gap=0.6)
+        self.assertTrue(motion.execute('chirp_twice')['accepted'])
+        self.assertEqual(robot.mutations(), [('robot.sound', {'tag': 'chirp'}),
+                                            ('robot.sound', {'tag': 'chirp'})])
+        self.assertEqual(sleeps, [0.6])
+
+    def test_look_left_and_right_use_expected_yaw_and_recentre(self):
+        for command, sign in (('look_left', 1), ('look_right', -1)):
+            robot = FakeRobot()
+            _, sleep, clock = fake_clock()
+            motion = self.make(robot, sleep=sleep, clock=clock)
+            self.assertTrue(motion.execute(command)['accepted'])
+            heads = [params for method, params in robot.mutations() if method == 'robot.head']
+            self.assertTrue(any(params['head_yaw'] * sign > 0.1 for params in heads))
+            self.assertEqual(heads[-1], voice.HEAD_ZERO)
+
+    def test_mouth_open_is_bounded_and_always_closes(self):
+        robot = FakeRobot()
+        _, sleep, clock = fake_clock()
+        motion = self.make(robot, sleep=sleep, clock=clock)
+        self.assertTrue(motion.execute('mouth_open')['accepted'])
+        mouths = [params for method, params in robot.mutations() if method == 'robot.mouth']
+        self.assertTrue(mouths)
+        self.assertEqual(mouths[0]['open'], 1.0)
+        self.assertEqual(mouths[-1]['open'], 0.0)
+
+    def test_head_up_uses_upward_pitch_and_recentres(self):
+        robot = FakeRobot()
+        _, sleep, clock = fake_clock()
+        motion = self.make(robot, sleep=sleep, clock=clock)
+        self.assertTrue(motion.execute('head_up')['accepted'])
+        heads = [params for method, params in robot.mutations() if method == 'robot.head']
+        self.assertTrue(any(params['head_pitch'] < -0.1 for params in heads))
+        self.assertEqual(heads[-1], voice.HEAD_ZERO)
 
 
 class SoundSkillTests(unittest.TestCase):

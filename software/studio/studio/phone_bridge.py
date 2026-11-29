@@ -106,8 +106,8 @@ def _grammar_json(model):
     try:
         if ECHO_DIR not in sys.path:
             sys.path.insert(0, ECHO_DIR)
-        from speech_control import COMMAND_GRAMMAR
-        entries.extend(COMMAND_GRAMMAR)
+        from speech_control import MOBILE_COMMAND_GRAMMAR
+        entries.extend(MOBILE_COMMAND_GRAMMAR)
     except Exception:
         pass
     try:
