@@ -16,7 +16,8 @@ UNIT = Path('/etc/systemd/system/duck-echo.service')
 DEFAULTS = Path('/etc/default/duck-echo')
 RUNTIME_FILES = ('duck_echo.py', 'install.py', 'duck-echo.service', 'README.md',
                  'voice_commands.py', 'speech_control.py', 'command_catalog.py', 'install_speech.py', 'pad_mapping.py',
-                 'continuous_audio.py', 'music_feel.py', 'music_interaction.py', 'audio_control.py')
+                 'continuous_audio.py', 'music_feel.py', 'music_interaction.py', 'audio_control.py',
+                 'assistant_realtime.py', 'assistantd.py', 'assistant_client.py', 'deepseek_session.py', 'robot_voice.py', 'microduck-assistant.service')
 CAPTURE_SETTINGS = {
     'Right PGA Mixer Mic3R Switch': 'on',
     'Left PGA Mixer Mic3R Switch': 'off',

@@ -1,0 +1,29 @@
+[Unit]
+Description=Microduck realtime voice assistant
+After=duck-echo.service
+BindsTo=duck-echo.service
+
+[Service]
+Type=simple
+User=radxa
+SupplementaryGroups=audio robot
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/microduck/resources/asr-deps
+EnvironmentFile=-/etc/microduck/assistant.env
+RuntimeDirectory=microduck-assistant
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/microduck/software/current/duck-echo/assistantd.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=8
+Nice=10
+CPUWeight=20
+MemoryMax=250M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

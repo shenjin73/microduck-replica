@@ -417,6 +417,15 @@ class ContinuousTests(unittest.TestCase):
         self.audio.feed(raw)
         self.assertEqual(len(observed), 1)
 
+    def test_external_playback_suppresses_capture_until_tail_expires(self):
+        self.start()
+        self.audio.set_playback(True)
+        self.assertTrue(self.audio.suppressed())
+        self.audio.set_playback(False)
+        self.assertTrue(self.audio.suppressed())
+        self.now[0] = 0.21
+        self.assertFalse(self.audio.suppressed())
+
     def test_stale_eof_cleanup_cannot_stop_new_session(self):
         process = self.start()
         entered, release = threading.Event(), threading.Event()

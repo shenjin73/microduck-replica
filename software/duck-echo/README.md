@@ -124,3 +124,11 @@ python3 duck_echo.py --help
 ```
 
 Linux 集成测试用临时假 arecord/aplay/amixer 程序运行真实子进程，覆盖录放、限时、断线、声卡忙碌、麦克风设置恢复；不代表真机声音已经验收。
+
+## 实时语音问答（assistantd）
+
+`assistantd` 复用豆包实时语音 WebSocket，把 ASR、LLM 和 TTS 放在同一条云端会话中。`speech_control.py` 先走本地命令目录，命中命令时不调用云端；未命中且不是否定、引用或多动作的语音才转发给 assistantd。问答首版不开放动作工具。
+
+未配置 Key 时，assistantd 仍保持运行，但请求会返回 `missing DoubaoVoice API key`。配置 `/etc/microduck/assistant.json` 或 `DOUBAO_VOICE_API_KEY` 后，再在 `/etc/default/duck-echo` 中设置 `ECHO_ASSISTANT=1` 并重启 `duck-echo` 与 `microduck-assistant`。不要为问答设置 `ECHO_ASSISTANT=1` 后再忘记配置凭据。
+
+`microduck-assistant.service` 与 `duck-echo` 联动启动和停止。播放回答时通过现有 `playback` 控制接口抑制收音，播放结束后约 250 ms 恢复，并清理旧音频。`assistant.json` 中的 `playback_gain` 控制问答播放幅度（当前鸭子设为 `0.25`），不改变系统音量或原生鸭叫。当前使用 DeepSeek `tide` 男声，并启用 `robot_effect`：55 Hz 环形调制、短梳状滤波、带通和轻失真；采用 10 bit、不重复采样以降低沙沙声。R3、Select、新问题或服务退出会取消当前 WebSocket 和播放。问答服务使用 `websockets 17.3`，不新增 Python 依赖。

@@ -22,6 +22,7 @@ class ProtocolTests(unittest.TestCase):
             def start(self): self.active = True
             def stop(self, play=False, announce=False): self.active = self.music_mode = False
             def set_music(self, enabled): self.music_mode = enabled
+            def set_playback(self, active): self.playback_active = active
         self.audio = Audio()
         self.feel = SimpleNamespace(snapshot=lambda: {'bpm': None, 'confidence': 0, 'feel': 'unknown'})
         self.hub = control.AudioControl(self.audio, self.feel)
@@ -66,6 +67,31 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(self.audio.active)
         self.hub.request({'method': 'set', 'listening': False})
         self.assertFalse(self.audio.active or self.audio.music_mode)
+
+    def test_asr_command_is_forwarded_to_existing_voice_executor(self):
+        calls = []
+        class Executor:
+            def execute(self, name):
+                calls.append(name)
+                return {'accepted': True}
+        class Voice:
+            ready = SimpleNamespace(is_set=lambda: True)
+            recognizer = object()
+            executor = Executor()
+            def last_view(self): return None
+        self.audio.voice = Voice()
+        response = self.hub.request({'method': 'command', 'name': 'stop'})
+        self.assertTrue(response['ok'])
+        self.assertEqual(calls, ['stop'])
+        self.assertFalse(self.hub.request({'method': 'command', 'name': 'not_a_command'})['ok'])
+
+    def test_playback_suppression_has_separate_boolean_control(self):
+        response = self.hub.request({'method': 'playback', 'active': True})
+        self.assertTrue(response['ok'])
+        self.assertTrue(self.audio.playback_active)
+        self.hub.request({'method': 'playback', 'active': False})
+        self.assertFalse(self.audio.playback_active)
+        self.assertFalse(self.hub.request({'method': 'playback', 'active': 1})['ok'])
 
     def test_reads_actual_active_state_after_physical_toggle(self):
         self.hub.request({'method': 'set', 'listening': True})

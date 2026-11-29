@@ -116,8 +116,9 @@ class ParserTests(unittest.TestCase):
         cases = {
             '先停一停': 'stop', '请停一下': 'stop', '麻烦停止下来吧': 'stop',
             '座': 'sit', '请坐下': 'sit', '请起立': 'stand',
-            '请向前走': 'forward', '继续往前走': 'forward', '走': 'forward',
+            '请向前走': 'forward', '继续往前走': 'forward', '走': 'forward', '你往前走': 'forward',
             '先往后走': 'backward', '请向后退': 'backward', '退': 'backward',
+            '你坐下': 'sit', '你停下来': 'stop',
             '坐': 'sit', '站': 'stand', '起': 'stand', '抬': 'head_up', '张': 'mouth_open',
             '请先向左转一下': 'turn_left', '原地右转弯': 'turn_right',
             '麻烦你把头抬起来': 'head_up', '请抬一下头': 'head_up',

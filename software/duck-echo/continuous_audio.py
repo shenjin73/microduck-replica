@@ -8,6 +8,7 @@ import time
 from voice_commands import updates_allowed,motion_lease,UpdateLocked
 
 LOG = logging.getLogger('duck-echo')
+VOICE_RATIO = 1.8
 RATE, FRAME_BYTES = 48000, 4
 
 
@@ -87,7 +88,7 @@ class PcmSegmenter:
                 if self.startup_bytes > 0:
                     self.startup_bytes -= len(selected)
                     continue
-                voiced = level['rms'] >= self.noise_floor * 2.5
+                voiced = level['rms'] >= self.noise_floor * VOICE_RATIO
                 if not self.phrase and not voiced:
                     # Only non-speech trains the environment estimate. Keep a
                     # conservative initial floor so quiet/DC windows cannot
@@ -271,6 +272,13 @@ class ContinuousAudio:
                     not self.active and not self.closed and generation == self.generation):
                 self.deactivation_pending = generation
                 self.condition.notify_all()
+
+    def set_playback(self, active):
+        with self.condition:
+            self.segmenter.reset()
+            self.stop_output = True
+            self.suppress_until = float('inf') if active else self.clock() + self.tail
+            self.condition.notify_all()
 
     def stop_playback(self):
         with self.condition:

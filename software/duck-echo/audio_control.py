@@ -53,6 +53,17 @@ class AudioControl:
             method = request.get('method')
             if method == 'status' and set(request) == {'method'}:
                 return {'ok': True, 'status': self.status()}
+            if method == 'playback' and set(request) == {'method', 'active'} and type(request['active']) is bool:
+                self.audio.set_playback(request['active'])
+                return {'ok': True, 'status': self.status()}
+            if method == 'command' and set(request) == {'method', 'name'}:
+                from voice_commands import ALL_COMMANDS
+                voice = getattr(self.audio, 'voice', None)
+                name = request['name']
+                if voice is None or name not in ALL_COMMANDS:
+                    return {'ok': False, 'error': 'voice command unavailable'}
+                result = voice.executor.execute(name)
+                return {'ok': result.get('accepted') is True, 'result': result, 'status': self.status()}
             if (method != 'set' or not {'listening', 'music'} & set(request) or
                     not set(request) <= {'method', 'listening', 'music'} or
                     any(type(value) is not bool for key, value in request.items() if key != 'method')):

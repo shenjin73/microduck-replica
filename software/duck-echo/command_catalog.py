@@ -1,4 +1,4 @@
-PREFIXES = ('', '请', '请你', '麻烦', '麻烦你', '先')
+PREFIXES = ('', '你', '请', '请你', '麻烦', '麻烦你', '先')
 SUFFIXES = ('', '吧', '啊', '呀')
 
 COMMAND_FORMS = {
@@ -56,6 +56,6 @@ def grammar_phrases():
     phrases = []
     for forms in ASR_FORMS.values():
         for form in forms:
-            for prefix in ('', '请', '先', '麻烦你', '不要', '别'):
+            for prefix in ('', '你', '请', '先', '麻烦你', '不要', '别'):
                 phrases.append(prefix + form)
     return list(dict.fromkeys(entry for phrase in phrases for entry in (phrase, ' '.join(phrase))))

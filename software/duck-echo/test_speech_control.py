@@ -1,3 +1,4 @@
+import array
 import threading
 import unittest
 
@@ -32,7 +33,29 @@ class FakeExecutor:
         return {'accepted': False}
 
 
+class FakeAssistant:
+    def __init__(self):
+        self.requests = []
+        self.cancelled = False
+        self.closed = False
+
+    def submit(self, pcm):
+        self.requests.append(pcm)
+
+    def cancel(self):
+        self.cancelled = True
+
+    def close(self):
+        self.closed = True
+
+
 class SpeechTests(unittest.TestCase):
+    def test_quiet_microphone_is_normalized_with_bounded_gain(self):
+        samples = array.array('h', [1000, -1000])
+        self.assertEqual(speech.normalize_mono(samples).tolist(), [8000, -8000])
+        loud = array.array('h', [20000, -20000])
+        self.assertEqual(speech.normalize_mono(loud).tolist(), [20000, -20000])
+
     def test_update_marker_invalidates_inflight_and_queued_recognition(self):
         entered,release=threading.Event(),threading.Event();blocked=[False]
         control=self.make(FakeRecognizer(entered=entered,release=release),guard=lambda:not blocked[0])
@@ -157,6 +180,24 @@ class SpeechTests(unittest.TestCase):
         control.submit(b'pcm')
         self.assertTrue(control.idle.wait(1))
         self.assertEqual(self.echoed, [b'pcm'])
+
+    def test_open_question_goes_to_assistant_but_local_command_does_not(self):
+        assistant = FakeAssistant()
+        control = self.make(FakeRecognizer('为什么天空是蓝色的', 0.95), assistant=assistant)
+        control.submit(b'question')
+        self.assertTrue(control.idle.wait(1))
+        self.assertEqual(assistant.requests, [b'question'])
+        self.assertEqual(self.executor.commands, [])
+        self.assertEqual(self.echoed, [])
+        control.close()
+        self.assertTrue(assistant.closed)
+
+        assistant = FakeAssistant()
+        control = self.make(FakeRecognizer('坐下', 1.0), assistant=assistant)
+        control.submit(b'command')
+        self.assertTrue(control.idle.wait(1))
+        self.assertEqual(assistant.requests, [])
+        self.assertEqual(self.executor.commands, ['sit'])
 
     def test_shadow_mode_recognizes_but_does_not_move(self):
         control = self.make(execute_commands=False)

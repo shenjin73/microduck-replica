@@ -11,6 +11,7 @@ import time
 
 from voice_commands import parse_commands,updates_allowed
 from command_catalog import grammar_phrases
+from assistant_client import AssistantClient
 
 LOG = logging.getLogger('duck-echo')
 
@@ -72,6 +73,14 @@ MOBILE_COMMAND_GRAMMAR = list(COMMAND_GRAMMAR)
 COMMAND_GRAMMAR = list(dict.fromkeys([*COMMAND_GRAMMAR, *grammar_phrases()]))
 
 
+def normalize_mono(mono):
+    peak = max((abs(value) for value in mono), default=0)
+    if peak <= 0:
+        return mono
+    gain = min(8.0, 18000.0 / peak) if peak < 18000 else 1.0
+    return array.array('h', (max(-32768, min(32767, round(value * gain))) for value in mono))
+
+
 class MandarinRecognizer:
     def __init__(self, model_path, dependencies=None):
         if dependencies:
@@ -115,7 +124,7 @@ class MandarinRecognizer:
         samples.frombytes(stereo[:len(stereo) // 4 * 4])
         # Input is already the selected microphone duplicated into stereo by
         # prepare_audio. Keep one channel; Kaldi's model config resamples 48k.
-        mono = samples[::2].tobytes()
+        mono = normalize_mono(samples[::2]).tobytes()
         recognizer = self.recognizer_type(self.model, rate, self._grammar_for())
         recognizer.SetWords(True)
         parts = []
@@ -130,8 +139,12 @@ class MandarinRecognizer:
 
 class VoiceControl:
     def __init__(self, recognizer_factory, executor, fallback, execute_commands=True,
-                 cue=None, ttl=6, clock=time.monotonic, recognize_speech=True,guard=updates_allowed):
+                 cue=None, ttl=6, clock=time.monotonic, recognize_speech=True,guard=updates_allowed,
+                 assistant=None):
         self.factory, self.executor, self.fallback = recognizer_factory, executor, fallback
+        if assistant is None and os.environ.get('ECHO_ASSISTANT') == '1':
+            assistant = AssistantClient()
+        self.assistant = assistant
         self.execute_commands, self.cue = execute_commands, cue
         self.recognize_speech = recognize_speech
         self.guard=guard
@@ -183,6 +196,8 @@ class VoiceControl:
         return self._recognizer if self.ready.is_set() else None
 
     def submit(self, pcm):
+        if self.assistant is not None:
+            self.assistant.cancel()
         with self.condition:
             if not self.guard():
                 self.cancel();return
@@ -199,6 +214,8 @@ class VoiceControl:
         cancel_motion = getattr(self.executor, 'cancel', None)
         if callable(cancel_motion):
             cancel_motion()
+        if self.assistant is not None:
+            self.assistant.cancel()
 
     def valid(self, job):
         with self.condition:
@@ -249,7 +266,10 @@ class VoiceControl:
                 LOG.info('speech command=%s confidence=%.2f',
                          ' '.join(commands) or 'none', result.get('confidence', 0))
                 if not commands or not self.execute_commands:
-                    self._echo(job)
+                    if commands or self.assistant is None:
+                        self._echo(job)
+                    else:
+                        self.assistant.submit(job[2])
                     self._record({'command': commands[-1] if commands else None,
                                   'shadow': not self.execute_commands})
                     continue
@@ -283,3 +303,5 @@ class VoiceControl:
         close_motion = getattr(self.executor, 'close', None)
         if callable(close_motion):
             close_motion()
+        if self.assistant is not None:
+            self.assistant.close()
