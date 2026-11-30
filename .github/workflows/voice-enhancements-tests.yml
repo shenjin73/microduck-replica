@@ -56,7 +56,7 @@ jobs:
               (cd software/duck-echo && python -m unittest -v \
                 test_assistantd test_assistant_realtime test_deepseek_session test_robot_voice \
                 test_voice_commands test_speech_control test_audio_control test_continuous_audio \
-                test_install_runtime test_native_guard) 2>&1 | tee "$log"
+                test_dualsense_mic test_dualsense_bridge test_duck_echo test_install_runtime test_native_guard) 2>&1 | tee "$log"
               ;;
             phone-interface)
               (cd software/studio && python -I -c "import sys; sys.path[:0]=['deps','.','dev']; import unittest; unittest.main(module=None,argv=['tests','tests.test_phone_bridge'],verbosity=2)") 2>&1 | tee "$log"

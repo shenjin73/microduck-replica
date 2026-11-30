@@ -1,0 +1,28 @@
+[Unit]
+Description=Microduck filtered DualSense gamepad and microphone
+After=bluetooth.service
+Wants=bluetooth.service
+Before=padd.service duck-echo.service
+
+[Service]
+Type=simple
+User=radxa
+Group=radxa
+SupplementaryGroups=audio input robot
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/duck-echo
+ExecStart=/usr/bin/python3 /opt/duck-echo/dualsense_bridge.py --pcm-socket /run/dualsense-mic/pcm.sock
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=5
+RuntimeDirectory=dualsense-mic
+RuntimeDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

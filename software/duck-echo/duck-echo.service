@@ -14,12 +14,13 @@ Environment=ECHO_PITCH=1.25
 Environment=ECHO_VOICE_MODE=off
 Environment=ECHO_TRIGGER_MODE=toggle
 Environment=ECHO_REPLY_MODE=duck
+Environment=ECHO_INPUT=
 Environment=OPENBLAS_NUM_THREADS=1
 Environment=OMP_NUM_THREADS=1
 EnvironmentFile=-/etc/default/duck-echo
 RuntimeDirectory=duck-echo
 RuntimeDirectoryMode=0700
-ExecStart=/usr/bin/python3 /opt/duck-echo/duck_echo.py daemon --capture-device ${ECHO_CAPTURE} --playback-device ${ECHO_PLAYBACK} --channel ${ECHO_CHANNEL} --pitch ${ECHO_PITCH} --voice-mode ${ECHO_VOICE_MODE} --trigger-mode ${ECHO_TRIGGER_MODE} --reply-mode ${ECHO_REPLY_MODE} --control-socket /run/duck-echo/control.sock
+ExecStart=/usr/bin/python3 /opt/duck-echo/duck_echo.py daemon --input $ECHO_INPUT --capture-device ${ECHO_CAPTURE} --playback-device ${ECHO_PLAYBACK} --channel ${ECHO_CHANNEL} --pitch ${ECHO_PITCH} --voice-mode ${ECHO_VOICE_MODE} --trigger-mode ${ECHO_TRIGGER_MODE} --reply-mode ${ECHO_REPLY_MODE} --control-socket /run/duck-echo/control.sock
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=5

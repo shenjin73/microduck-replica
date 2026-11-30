@@ -3,8 +3,11 @@ import array
 import importlib
 import math
 import signal
+import socket
+import tempfile
 import threading
 import time
+from pathlib import Path
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -255,6 +258,46 @@ class CaptureProcess:
 
     def wait(self, timeout=None):
         return self.returncode
+
+
+class SocketCaptureTests(unittest.TestCase):
+    def test_alsa_factory_keeps_existing_contract(self):
+        errors = tempfile.TemporaryFile()
+        with patch.object(continuous.subprocess, 'Popen') as spawn:
+            continuous.capture_process('mic', errors)
+        command = spawn.call_args.args[0]
+        self.assertEqual(command[:4], ['arecord', '-q', '-D', 'mic'])
+        self.assertEqual(spawn.call_args.kwargs['stderr'], errors)
+        errors.close()
+
+    def test_unix_capture_reads_pcm_and_supports_reaper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'pcm.sock'
+            server = socket.socket(socket.AF_UNIX)
+            server.bind(str(path))
+            server.listen(1)
+
+            def send():
+                client, _ = server.accept()
+                client.sendall(b'pcm-data')
+                client.close()
+
+            thread = threading.Thread(target=send)
+            thread.start()
+            errors = tempfile.TemporaryFile()
+            self.addCleanup(errors.close)
+            process = continuous.capture_process('unix:' + str(path), errors)
+            self.assertEqual(process.stdout.read(8), b'pcm-data')
+            self.assertEqual(process.stdout.read(1), b'')
+            process.terminate()
+            self.assertEqual(process.wait(timeout=1), 0)
+            self.assertEqual(process.poll(), 0)
+            thread.join(timeout=1)
+            server.close()
+
+    def test_relative_socket_path_is_rejected(self):
+        with self.assertRaises(ValueError):
+            continuous.SocketCapture('relative.sock')
 
 
 class ContinuousTests(unittest.TestCase):

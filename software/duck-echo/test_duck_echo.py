@@ -265,6 +265,17 @@ class TriggerModeTests(unittest.TestCase):
             echo.daemon(audio, stopped)
         self.assertEqual(audio.calls, [])
 
+    def test_explicit_input_bypasses_null_mapping_device(self):
+        import threading
+        stopped = threading.Event()
+        audio = FakeAudio()
+        audio.active = True
+        audio.voice = None
+        with patch.object(echo, 'devices', return_value=[]) as scan, \
+                patch.object(stopped, 'wait', side_effect=lambda delay: stopped.set()):
+            echo.daemon(audio, stopped, selected='/dev/input/event5')
+        scan.assert_called_with()
+
     def test_factory_defaults_to_toggle_and_retains_explicit_hold(self):
         import continuous_audio
         self.assertTrue(hasattr(echo, 'make_button'), 'trigger-mode factory is missing')

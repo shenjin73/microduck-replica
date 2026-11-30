@@ -1,6 +1,7 @@
 """One continuous PCM source, bounded utterances, and cancellable echo dispatch."""
 import logging
 from collections import deque
+import socket
 import subprocess
 import tempfile
 import threading
@@ -10,6 +11,49 @@ from voice_commands import updates_allowed,motion_lease,UpdateLocked
 LOG = logging.getLogger('duck-echo')
 VOICE_RATIO = 1.8
 RATE, FRAME_BYTES = 48000, 4
+
+
+class SocketCapture:
+    def __init__(self, path):
+        if not path.startswith('/') or '\0' in path or len(path.encode()) >= 100:
+            raise ValueError('invalid PCM socket path')
+        self.socket = socket.socket(socket.AF_UNIX)
+        self.socket.settimeout(1)
+        self.socket.connect(path)
+        self.socket.settimeout(None)
+        self.stdout = self.socket.makefile('rb', buffering=0)
+        self.closed = threading.Event()
+
+    def poll(self):
+        return 0 if self.closed.is_set() else None
+
+    def terminate(self):
+        if not self.closed.is_set():
+            try:
+                self.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self.stdout.close()
+            self.socket.close()
+            self.closed.set()
+
+    def wait(self, timeout=None):
+        if not self.closed.wait(timeout):
+            raise subprocess.TimeoutExpired('pcm-socket', timeout)
+        return 0
+
+    def kill(self):
+        self.terminate()
+
+
+def capture_process(device, errors):
+    if device.startswith('unix:'):
+        return SocketCapture(device[5:])
+    return subprocess.Popen([
+        'arecord', '-q', '-D', device, '-t', 'raw',
+        '-f', 'S16_LE', '-c', '2', '-r', str(RATE),
+        '--period-time=20000', '--buffer-time=80000',
+    ], stdout=subprocess.PIPE, stderr=errors)
 
 
 class ToggleButton:
@@ -442,11 +486,7 @@ class ContinuousAudio:
             process = None
             reaper = capture_stop = None
             try:
-                process = subprocess.Popen([
-                    'arecord', '-q', '-D', self.capture_device, '-t', 'raw',
-                    '-f', 'S16_LE', '-c', '2', '-r', str(RATE),
-                    '--period-time=20000', '--buffer-time=80000',
-                ], stdout=subprocess.PIPE, stderr=errors)
+                process = capture_process(self.capture_device, errors)
                 # Exactly one reaper owns this process. Repeated off/cancel
                 # events only set its Event; cleanup joins the same owner.
                 capture_stop = threading.Event()

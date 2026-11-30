@@ -116,11 +116,59 @@ sudo python3 /opt/duck-echo/install.py uninstall
 
 卸载会关闭复读服务并恢复安装前的麦克风采集设置。程序和备份留在 /opt/duck-echo、/var/lib/duck-echo；喇叭音量不受该安装脚本修改。安装或升级失败时会尝试恢复本次修改的文件、采集设置和此前的复读服务状态；恢复失败会明确输出错误。
 
+## DualSense 蓝牙麦克风与过滤手柄（正式服务已验收）
+
+`dualsense_mic.py` 是独立的普通 DualSense（`054C:0CE6`）麦克风探测和 WAV 录音工具，不接管 `padd`、不转发手柄输入、不调用 robotd，也不改变当前 HAT 麦克风和服务配置。它需要系统 `libopus0` 运行时，通过 Python `ctypes` 调用，不需要 PipeWire、编译器或额外 Python 包。DualSense Edge 和第三方克隆不在本原型范围内。
+
+2026-11-30 已在 Radxa Zero 3W / ARM64 实测：只读探测收到 2090 个扩展 `0x31` 报告；启用后录制 14.99 秒，1499 个音频帧、0 解码错误，peak 6543、RMS 594。现有 Vosk 模型离线识别出“站起来、坐下来、往前走、停下来”，随后自由句识别不完整。该结果证明采集和离线识别链路可用，不代表已接入实时服务或达到最终识别率。
+
+首次配对时必须先让适配器保持 pairable，再配对手柄；否则可能得到 `Paired: yes`、`Bonded: no` 的临时配对，BlueZ 会拒绝建立 HID：
+
+```bash
+bluetoothctl pairable on
+bluetoothctl pair <手柄MAC>
+bluetoothctl trust <手柄MAC>
+bluetoothctl connect <手柄MAC>
+bluetoothctl info <手柄MAC>  # 必须确认 Bonded: yes，并出现 hidraw
+```
+
+先让鸭子停止运动并保留 Xbox 为运动手柄。按 Create + PS 配对 DualSense 后执行：
+
+```bash
+# 若系统还没有 Opus 运行时，只需安装一次；本原型不自动修改系统包。
+sudo apt-get install libopus0
+
+# 只列出 hidraw，不读写手柄。
+python3 dualsense_mic.py list
+
+# 只读探测：读取 feature 0x05 和输入报告，不发送麦克风启用报告。
+python3 dualsense_mic.py probe-safe --seconds 3
+
+# 明确启用麦克风并录 10 秒；录音期间在手柄附近说话。
+python3 dualsense_mic.py capture --seconds 10 --output /tmp/dualsense-mic.wav
+```
+
+`probe-safe` 应看到 `0x31` 普通报告；`capture` 才会发送带 CRC 的 `0x32` 启用报告和 500 ms keepalive，输出 48 kHz、16 bit、单声道 WAV，并汇总音频帧数、解码错误、peak 和 RMS。没有音频帧、HID 断连、写失败或超过 2 秒无报告时返回非零退出码，不能把只生成 WAV 文件当成录音成功。
+
+开启麦克风后，音频与普通输入共用 `0x31` 报告，物理 DualSense 的 evdev 摇杆可能出现假输入。原型阶段不得让 `padd` 接管它；工具发现 `/run/padd/mapping-state.json` 已选择 DualSense 或状态无法安全解析时会拒绝 `capture`。首次实测中 `padd` 曾自动选择 DualSense，因此录音后已立即断开手柄。录音结束后先重连/重启 DualSense 清除双工状态，再把它当普通手柄使用。
+
+正式接入由以下文件和服务组成：
+
+- `dualsense_bridge.py`：过滤所有音频报告，只把普通报告发给 `Microduck DualSense Filtered` 虚拟手柄，同时通过 `/run/dualsense-mic/pcm.sock` 输出 48 kHz 双声道 PCM。
+- `dualsense-mic.rules`：隐藏物理 DualSense event 节点，保留 hidraw 和 uinput 的 input 组权限，防止 `padd` 读取未过滤输入。
+- `dualsense-bridge.service`：桥接常驻，不能随监听开关退出。
+- `dualsense-mic.conf`：把 `ECHO_CAPTURE` 切换为 `unix:/run/dualsense-mic/pcm.sock`。
+- `r3_voice_bridge.py` 与 `r3-dualsense.conf`：独立 R3 服务按名称监听虚拟手柄，不要求修改受兼容性保护的官方 `duck_echo.py`。
+
+2026-11-30 正式服务实测：`dualsense-bridge`、`padd`、`duck-echo`、`microduck-assistant`、`r3-voice-bridge` 和 `robotd` 全部 active，`voice-guard.py` 返回 0。R3 开启后说“停下来”，日志为 `speech command=stop`，动作接口返回 `accepted=true`、`stopped=true`。麦克风保持开启会增加手柄耗电；长期重连、其他动作命令和识别率 A/B 仍需继续验收。
+
 ## 离线验证
 
 ```bash
 python3 -m unittest discover -v
+python3 -m unittest -v test_dualsense_mic
 python3 duck_echo.py --help
+python3 dualsense_mic.py --help
 ```
 
 Linux 集成测试用临时假 arecord/aplay/amixer 程序运行真实子进程，覆盖录放、限时、断线、声卡忙碌、麦克风设置恢复；不代表真机声音已经验收。

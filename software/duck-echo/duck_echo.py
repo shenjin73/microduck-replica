@@ -392,9 +392,10 @@ def daemon(audio, stopped, selected=None, trigger_mode='toggle'):
     announced = False
     while not stopped.is_set():
         mapping=PAD_MAPPING.read()
-        available = devices(mapping['node']) if mapping.get('node') or mapping.get('legacy') else []
         if selected:
-            available = [item for item in available if item['path'] == selected]
+            available = [item for item in devices() if selected in (item['path'], item['name'])]
+        else:
+            available = devices(mapping['node']) if mapping.get('node') or mapping.get('legacy') else []
         if not available:
             if not announced:
                 LOG.info('waiting for a gamepad with R3; existing padd keeps control')
@@ -413,7 +414,7 @@ def daemon(audio, stopped, selected=None, trigger_mode='toggle'):
             resync = False
             while not stopped.is_set():
                 current_mapping=PAD_MAPPING.read()
-                if not current_mapping.get('legacy') and current_mapping.get('node')!=item['path']:break
+                if not selected and not current_mapping.get('legacy') and current_mapping.get('node')!=item['path']:break
                 button.update(current_mapping)
                 readable, _, _ = select.select([fd], [], [], 0.1)
                 if readable:
@@ -452,7 +453,7 @@ def main(argv=None):
     parser.add_argument('--pitch', type=float, default=1.25, help='pitch AND speed ratio; 1.0 = original')
     parser.add_argument('--maximum', type=int, default=10)
     parser.add_argument('--seconds', type=float, default=4)
-    parser.add_argument('--input', help='optional fixed /dev/input/eventN')
+    parser.add_argument('--input', help='optional fixed /dev/input/eventN or exact input device name')
     parser.add_argument('--trigger-mode', choices=['toggle', 'hold'], default='toggle')
     parser.add_argument('--voice-mode', choices=['off', 'shadow', 'actions'], default='off')
     parser.add_argument('--reply-mode', choices=['duck', 'echo'], default='duck',

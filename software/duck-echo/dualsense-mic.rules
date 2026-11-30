@@ -1,0 +1,4 @@
+ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", KERNELS=="0005:054C:0CE6.*", RUN+="/bin/rm -f /dev/input/%k"
+ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", KERNELS=="0005:054C:0CE6.*", ENV{ID_INPUT_JOYSTICK}="0"
+ACTION=="add", SUBSYSTEM=="hidraw", KERNELS=="0005:054C:0CE6.*", GROUP="input", MODE="0660"
+ACTION=="add", KERNEL=="uinput", GROUP="input", MODE="0660"
