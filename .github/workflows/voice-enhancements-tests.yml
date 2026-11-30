@@ -1,0 +1,86 @@
+name: Voice enhancements scoped tests
+
+on:
+  push:
+    branches: [master, feature/voice-enhancements]
+    paths:
+      - 'software/duck-echo/**'
+      - 'software/studio/studio/phone_bridge.py'
+      - 'software/studio/tests/test_phone_bridge.py'
+      - 'software/updater/package.py'
+      - 'software/updater/tests/test_packages.py'
+      - '.github/workflows/voice-enhancements-tests.yml'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'software/duck-echo/**'
+      - 'software/studio/studio/phone_bridge.py'
+      - 'software/studio/tests/test_phone_bridge.py'
+      - 'software/updater/package.py'
+      - 'software/updater/tests/test_packages.py'
+      - '.github/workflows/voice-enhancements-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voice-scoped-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scoped-tests:
+    name: Scoped / ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [voice, phone-interface, packaging]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install voice dependency
+        if: matrix.suite == 'voice'
+        run: python -m pip install 'websockets==17.3'
+      - name: Run agreed scoped tests
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/scoped-test-logs"
+          log="$RUNNER_TEMP/scoped-test-logs/${{ matrix.suite }}.log"
+          case '${{ matrix.suite }}' in
+            voice)
+              (cd software/duck-echo && python -m unittest -v \
+                test_assistantd test_assistant_realtime test_deepseek_session test_robot_voice \
+                test_voice_commands test_speech_control test_audio_control test_continuous_audio \
+                test_install_runtime test_native_guard) 2>&1 | tee "$log"
+              ;;
+            phone-interface)
+              (cd software/studio && python -I -c "import sys; sys.path[:0]=['deps','.','dev']; import unittest; unittest.main(module=None,argv=['tests','tests.test_phone_bridge'],verbosity=2)") 2>&1 | tee "$log"
+              ;;
+            packaging)
+              python -m unittest discover -s software/updater/tests -p test_packages.py -v 2>&1 | tee "$log"
+              ;;
+          esac
+      - name: Publish failing test names
+        if: failure()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/scoped-test-logs/${{ matrix.suite }}.log"
+          if [[ -f "$log" ]]; then
+            while IFS= read -r line; do
+              line="${line//'%'/'%25'}"
+              printf '::error title=Scoped test failure::%s\n' "$line"
+            done < <(grep -E '^FAIL:|^ERROR:|^FAILED ' "$log" || true)
+          fi
+      - name: Save scoped test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voice-scoped-${{ matrix.suite }}
+          path: ${{ runner.temp }}/scoped-test-logs/
+          if-no-files-found: ignore
+          retention-days: 7
