@@ -5,9 +5,12 @@
 保重点，不全部铺开；不得未经确认扩大scope。
 本轮是管理、迁移和验证自己的增强，不是修好上游整个项目。
 
-## 当前开发分支
+## 已完成的迁移来源
 
-`feature/voice-enhancements` 从 fork 的 `master` 基线
+增强已合入我们 fork 的 `master`，迁移分支随后清理。后续新功能从最新 `master`
+创建新的功能分支；仍需先确认范围，不扩大到无关上游问题。
+
+原 `feature/voice-enhancements` 从 fork 的 `master` 基线
 `f7a62aba9ef5aab4d8ff8ad8013d921a3158d734` 建立，只迁入：
 
 - 原 `16cf39b`：本地语音命令扩展，当前提交 `3dc4699`。
@@ -38,7 +41,7 @@ Studio全量及浏览器E2E、总览、IMU标定、传感器/Wi-Fi页面、模�
 
 `maintenance/studio-ci-investigation` 保存原调查历史（含 `71b8aab`）及
 后续未发布的测试调查，归档提交 `0d25c1a`。这是WIP维护分支，不是部署版本。
-旧 `feature/migrate-voice-enhancements` 也保留，不作为当前增强合并分支。
+旧 `feature/migrate-voice-enhancements` 已清理，维护分支继续保留调查历史。
 
-未删除调查成果，未强推改写旧历史，未合并fork的master，未替换父项目
-`reference/`，未接入submodule，也未部署机器人。
+未丢弃调查成果，未强推改写历史，也未修改原作者仓库。整机父仓库已用
+`reference/microduck-replica` submodule 固定我们的源码版本；本次合并不部署机器人。
