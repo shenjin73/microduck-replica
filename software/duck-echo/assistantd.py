@@ -3,6 +3,7 @@ import array
 import base64
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import select
@@ -10,12 +11,21 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 from assistant_realtime import RealtimeSession, pcm48k_stereo_to_16k_mono
-from robot_voice import RobotVoice
+from robot_voice import DEFAULT_PRESET, PRESETS, RobotVoice
+
+from self_status import (SelfStatus, TEMPERATURE, VOLTAGE, VOLUME_DOWN, VOLUME_UP, VOLUME_QUERY, VOLUME_SET,
+                         WIFI_QUERY, self_command, volume_percent)
+from analyzer_client import AnalyzerClient, should_analyze
 
 LOG = logging.getLogger('assistantd')
 MAX_REQUEST = 12 * 1024 * 1024
+MIN_PLAYBACK_GAIN = 0.05
+VOLUME_STEP = 0.05
+PREBUFFER_MS = 100
+ALSA_BUFFER_MS = 200
 
 
 def scale_pcm(data, gain):
@@ -32,11 +42,54 @@ def scale_pcm(data, gain):
 
 
 class PcmPlayer:
-    def __init__(self, device='plughw:CARD=aic3104,DEV=0', gain=1.0, robot_effect=False):
+    def __init__(self, device='plughw:CARD=aic3104,DEV=0', gain=1.0, robot_effect=False,
+                 robot_preset=DEFAULT_PRESET, voice_pitch=None,
+                 prebuffer_ms=PREBUFFER_MS, buffer_ms=ALSA_BUFFER_MS):
         self.device = device
         self.gain = gain
-        self.fx = RobotVoice('standard') if robot_effect else None
+        self.prebuffer_ms = min(500, max(0, int(prebuffer_ms)))
+        self.buffer_ms = min(1000, max(80, int(buffer_ms)))
+        preset = None
+        if robot_effect:
+            preset = robot_preset if isinstance(robot_preset, str) and robot_preset in PRESETS else DEFAULT_PRESET
+            self.fx = RobotVoice(preset)
+        else:
+            self.fx = None
+        if voice_pitch is None:
+            voice_pitch = PRESETS[preset]['pitch'] if preset else 1.0
+        try:
+            voice_pitch = float(voice_pitch)
+        except (TypeError, ValueError):
+            voice_pitch = 1.0
+        # aplay gets the same 24 kHz samples at a slightly higher rate: pitch
+        # and speed rise together, which is what keeps the voice from sounding
+        # like a human reading a line.
+        self.voice_pitch = min(1.6, max(0.75, voice_pitch))
+        self.rate = int(round(24000 * self.voice_pitch))
+        self.prebuffer_bytes = int(self.rate * self.prebuffer_ms / 1000) * 2
         self.proc = None
+        self.pending = bytearray()
+        self.created_at = time.monotonic()
+
+    def _start(self):
+        self.proc = subprocess.Popen([
+            'aplay', '-q', '-D', self.device, '-t', 'raw', '-f', 'S16_LE',
+            '-c', '1', '-r', str(self.rate),
+            f'--buffer-time={self.buffer_ms * 1000}', '--period-time=20000',
+        ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
+        LOG.info('speaker playback started %.0f ms after dispatch; prebuffer=%d ms, alsa_buffer=%d ms',
+                 (time.monotonic() - self.created_at) * 1000, self.prebuffer_ms, self.buffer_ms)
+
+    def _write(self, data):
+        view = memoryview(data)
+        while view:
+            if self.proc.poll() is not None:
+                raise RuntimeError(f'speaker exited with status {self.proc.returncode}')
+            _, ready, _ = select.select([], [self.proc.stdin], [], 1)
+            if not ready:
+                raise RuntimeError('speaker write timeout')
+            count = os.write(self.proc.stdin.fileno(), view[:4096])
+            view = view[count:]
 
     def write(self, data):
         if not data:
@@ -45,19 +98,24 @@ class PcmPlayer:
         if self.fx is not None:
             data = self.fx.process(data)
         if self.proc is None:
-            self.proc = subprocess.Popen([
-                'aplay', '-q', '-D', self.device, '-t', 'raw', '-f', 'S16_LE',
-                '-c', '1', '-r', '24000', '--buffer-time=120000', '--period-time=20000',
-            ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        view = memoryview(data)
-        while view:
-            _, ready, _ = select.select([], [self.proc.stdin], [], 1)
-            if not ready:
-                raise RuntimeError('speaker write timeout')
-            count = os.write(self.proc.stdin.fileno(), view[:4096])
-            view = view[count:]
+            self.pending.extend(data)
+            if len(self.pending) < self.prebuffer_bytes:
+                return
+            data = bytes(self.pending)
+            self.pending.clear()
+            self._start()
+        self._write(data)
 
     def close(self, drain=False):
+        if self.proc is None and drain and self.pending:
+            try:
+                data = bytes(self.pending)
+                self.pending.clear()
+                self._start()
+                self._write(data)
+            except (OSError, RuntimeError):
+                LOG.exception('failed to flush the final audio buffer')
+        self.pending.clear()
         proc, self.proc = self.proc, None
         if proc is None:
             return
@@ -102,7 +160,7 @@ def voice_command(name, path='/run/duck-echo/control.sock'):
 def command_result_text(command, result):
     if result.get('accepted') is not True:
         reason = str(result.get('reason') or '当前状态不允许')[:80]
-        return '动作未执行：' + reason
+        return '这次没做成：' + reason
     if command == 'stand':
         return '我已经站着了' if result.get('changed') is False else '正在站起来'
     if command == 'sit':
@@ -116,15 +174,91 @@ def command_result_text(command, result):
 
 
 class AssistantServer:
-    def __init__(self, path, config, session_factory=None, playback=playback_control):
+    def __init__(self, path, config, session_factory=None, playback=playback_control, status=None, analyzer=None):
         self.path = Path(path)
         self.config = config
         self.session_factory = session_factory
         self.playback = playback
         self.stop = threading.Event()
         self.lock = threading.Lock()
+        self.volume_lock = threading.Lock()
+        if status is None:
+            from voice_commands import RobotClient
+            status = SelfStatus(RobotClient())
+        self.status = status
+        self.analyzer = analyzer or AnalyzerClient()
         self.current_cancel = None
         self.server = None
+
+    def playback_gain(self):
+        with self.volume_lock:
+            value = self.config.get('playback_gain', 1.0)
+            if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                    or not math.isfinite(value) or not 0 < value <= 1):
+                value = 1.0
+            return float(value)
+
+    def adjust_volume(self, command):
+        with self.volume_lock:
+            value = self.config.get('playback_gain', 1.0)
+            if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                    or not math.isfinite(value) or not 0 < value <= 1):
+                value = 1.0
+            updated = (min(1.0, value + VOLUME_STEP) if command == VOLUME_UP
+                       else max(MIN_PLAYBACK_GAIN, value - VOLUME_STEP))
+            updated = round(updated, 2)
+            if updated == value:
+                return '已经是最大音量了。' if command == VOLUME_UP else '已经是最小音量了。'
+            self.config['playback_gain'] = updated
+            return f'音量已调到 {round(updated * 100)}%。'
+
+    def set_volume(self, text):
+        value = volume_percent(text)
+        if value is None:
+            return '我没听清要调到百分之多少。'
+        if not MIN_PLAYBACK_GAIN <= value / 100 <= 1.0:
+            return '语音音量可以调到 5% 到 100%。'
+        with self.volume_lock:
+            self.config['playback_gain'] = value / 100
+        return f'音量已调到 {value}%。'
+
+    def current_wifi(self):
+        try:
+            result = subprocess.run(['nmcli', '-t', '-f', 'ACTIVE,SSID,DEVICE', 'dev', 'wifi'],
+                                    capture_output=True, text=True, timeout=5, check=False)
+            for line in result.stdout.splitlines():
+                if line.startswith('yes:'):
+                    ssid, _device = line.split(':', 1)[1].rsplit(':', 1)
+                    return f'当前连接的 Wi-Fi 是 {ssid}。'
+            return '现在没有连接 Wi-Fi。'
+        except (OSError, subprocess.TimeoutExpired):
+            return '我现在读不到 Wi-Fi 连接状态。'
+
+    def local_answer(self, heard):
+        command = self_command(heard)
+        if command in (TEMPERATURE, VOLTAGE):
+            answer = self.status.answer(command)
+        elif command in (VOLUME_UP, VOLUME_DOWN):
+            answer = self.adjust_volume(command)
+        elif command == VOLUME_SET:
+            answer = self.set_volume(heard)
+        elif command == VOLUME_QUERY:
+            answer = f'我现在的语音音量是 {round(self.playback_gain() * 100)}%。'
+        elif command == WIFI_QUERY:
+            answer = self.current_wifi()
+        else:
+            return None
+        LOG.info('local self-status command: %s', command)
+        return answer
+
+    def analysis_answer(self, heard):
+        if not should_analyze(heard):
+            return None
+        try:
+            return self.analyzer.ask(heard)
+        except (OSError, RuntimeError, ValueError) as exc:
+            LOG.warning('analyzer unavailable: %s', exc)
+            return '排障分析现在不可用，请稍后再试。'
 
     def cancel(self):
         with self.lock:
@@ -146,9 +280,13 @@ class AssistantServer:
             raise ValueError('request must be an object')
         return request
 
-    def _worker(self, client, pcm):
-        player = PcmPlayer(gain=self.config.get('playback_gain', 1.0),
-                           robot_effect=self.config.get('robot_effect') is True)
+    def _worker(self, client, pcm, transcript=None):
+        player = PcmPlayer(gain=self.playback_gain(),
+                           robot_effect=self.config.get('robot_effect') is True,
+                           robot_preset=self.config.get('robot_preset') or DEFAULT_PRESET,
+                           voice_pitch=self.config.get('voice_pitch'),
+                           prebuffer_ms=self.config.get('prebuffer_ms', PREBUFFER_MS),
+                           buffer_ms=self.config.get('buffer_ms', ALSA_BUFFER_MS))
         playing = False
         try:
             factory = self.session_factory
@@ -184,9 +322,12 @@ class AssistantServer:
                                                 'command': command, 'result': result}, ensure_ascii=False) + '\n').encode())
                     return command_result_text(command, result)
                 session.semantic_handler = semantic_command
+            session.local_answer_handler = self.local_answer
+            session.analysis_handler = self.analysis_answer
 
             def audio(data):
                 nonlocal playing
+                player.gain = self.playback_gain()
                 if not playing:
                     self.playback(True)
                     playing = True
@@ -197,7 +338,10 @@ class AssistantServer:
 
             with self.lock:
                 cancel = self.current_cancel
-            session.ask(pcm, audio, text, cancel)
+            if transcript is not None and self.config.get('provider') == 'deepseek':
+                session.ask_text(transcript, audio, text, cancel)
+            else:
+                session.ask(pcm, audio, text, cancel)
             client.sendall(b'{"ok":true,"event":"done"}\n')
         except Exception as error:
             try:
@@ -223,14 +367,18 @@ class AssistantServer:
                 client.sendall(b'{"ok":true,"event":"cancelled"}\n')
                 client.close()
                 return
-            if op != 'ask' or set(request) != {'op', 'pcm_b64'}:
-                raise ValueError('expected ask with pcm_b64')
+            if op != 'ask' or not set(request) <= {'op', 'pcm_b64', 'text'} or 'pcm_b64' not in request:
+                raise ValueError('expected ask with pcm_b64 and optional text')
+            transcript = request.get('text')
+            if transcript is not None and (not isinstance(transcript, str)
+                                           or not transcript.strip() or len(transcript) > 1000):
+                raise ValueError('invalid local transcript')
             pcm = pcm48k_stereo_to_16k_mono(base64.b64decode(request['pcm_b64'], validate=True))
             self.cancel()
             with self.lock:
                 self.current_cancel = threading.Event()
             client.sendall(b'{"ok":true,"event":"started"}\n')
-            self._worker(client, pcm)
+            self._worker(client, pcm, transcript)
         except Exception as error:
             try:
                 client.sendall((json.dumps({'ok': False, 'event': 'error',

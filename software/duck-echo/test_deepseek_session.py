@@ -33,6 +33,17 @@ class FakeConnection:
         pass
 
 
+class SequencedConnection(FakeConnection):
+    """FakeConnection that serves one response per request."""
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    def getresponse(self):
+        return self.responses.pop(0)
+
+
 class FakeWebSocket:
     def __init__(self, messages):
         self.messages = list(messages)
@@ -86,9 +97,14 @@ class DeepSeekTests(unittest.TestCase):
 
     def test_tts_uses_pcm_websocket(self):
         ws = FakeWebSocket([b'pcm', json.dumps({'code': 'success'})])
-        session = DeepSeekSession('secret', connect=lambda *args, **kwargs: ws)
+        options = {}
+        def connect(*args, **kwargs):
+            options.update(kwargs)
+            return ws
+        session = DeepSeekSession('secret', connect=connect)
         audio = []
         session.tts('你好', audio.append)
+        self.assertIsNone(options['proxy'])
         self.assertEqual(audio, [b'pcm'])
         self.assertEqual(ws.sent[0], {'event': 'text', 'text': '你好'})
         self.assertEqual(ws.sent[1], {'event': 'finish_text'})
@@ -113,6 +129,37 @@ class DeepSeekTests(unittest.TestCase):
         self.assertEqual(request['tools'][0]['function']['name'], 'duck_command')
         self.assertFalse(request['stream'])
 
+    def test_negative_answer_is_retried_once(self):
+        first = {'message': {'content': '我不会讲笑话，我只会走路和叫。'}}
+        second = {'message': {'content': '能！来听个鸭子冷笑话：鸭子为什么过马路？因为它想到对面去！'}}
+        connection = SequencedConnection([
+            FakeResponse([json.dumps({'choices': [first]}).encode()]),
+            FakeResponse([json.dumps({'choices': [second]}).encode()]),
+        ])
+        session = DeepSeekSession('secret')
+        session._connection = lambda timeout=20: connection
+        result = session.route('你会讲笑话吗')
+        self.assertEqual(result['kind'], 'text')
+        self.assertEqual(result['text'], second['message']['content'])
+        self.assertEqual(len(connection.requests), 2)
+        retry = json.loads(connection.requests[1][2])
+        self.assertEqual(retry['messages'][-1]['role'], 'user')
+        self.assertIn('消极', retry['messages'][-1]['content'])
+
+    def test_second_negative_answer_is_used_without_extra_request(self):
+        answers = [
+            {'message': {'content': '我不会讲笑话。'}},
+            {'message': {'content': '我只会走路。'}},
+        ]
+        connection = SequencedConnection([
+            FakeResponse([json.dumps({'choices': [item]}).encode()]) for item in answers
+        ])
+        session = DeepSeekSession('secret')
+        session._connection = lambda timeout=20: connection
+        result = session.route('讲个笑话')
+        self.assertEqual(result['text'], '我只会走路。')
+        self.assertEqual(len(connection.requests), 2)
+
     def test_prose_action_claim_is_not_executed_or_repeated(self):
         message = {'message': {'content': '收到命令，正在执行'}}
         connection = FakeConnection(FakeResponse([json.dumps({'choices': [message]}).encode()]))
@@ -132,6 +179,36 @@ class DeepSeekTests(unittest.TestCase):
         answer = session.ask(b'pcm', lambda _: None, lambda _: None)
         self.assertEqual(answer, '看向右边')
         self.assertEqual(calls, ['look_right'])
+
+    def test_local_status_answer_bypasses_llm_and_uses_tts(self):
+        session = DeepSeekSession('secret')
+        session.asr = lambda pcm: '你的电压是多少'
+        session.route = lambda *args: self.fail('local status reached the LLM router')
+        session.local_answer_handler = lambda text: '我的电池电压现在是 7.6 伏。'
+        text, audio = [], []
+        session.tts = lambda answer, on_audio: (text.append(answer), on_audio(b'audio'))
+        answer = session.ask(b'pcm', audio.append, lambda _: None)
+        self.assertEqual(answer, '我的电池电压现在是 7.6 伏。')
+        self.assertEqual(text, [answer])
+        self.assertEqual(audio, [b'audio'])
+
+    def test_analysis_answer_bypasses_command_router(self):
+        session = DeepSeekSession('secret')
+        session.asr = lambda pcm: '转动11号舵机'
+        session.route = lambda *args: self.fail('analysis reached the action router')
+        session.analysis_handler = lambda text: '11 号舵机已恢复原始位置。'
+        session.tts = lambda text, on_audio: on_audio(b'audio')
+        self.assertEqual(session.ask(b'pcm', lambda _: None, lambda _: None), '11 号舵机已恢复原始位置。')
+
+    def test_local_transcript_skips_remote_asr(self):
+        session = DeepSeekSession('secret')
+        session.asr = lambda pcm: self.fail('local transcript still reached remote ASR')
+        session.route = lambda text: {'kind': 'text', 'text': '因为瑞利散射'}
+        session.tts = lambda text, on_audio: on_audio(b'audio')
+        audio = []
+        answer = session.ask_text('天空为什么是蓝色', audio.append, lambda _: None)
+        self.assertEqual(answer, '因为瑞利散射')
+        self.assertEqual(audio, [b'audio'])
 
     def test_full_pipeline_keeps_short_history(self):
         session = DeepSeekSession('secret')

@@ -179,4 +179,15 @@ Linux 集成测试用临时假 arecord/aplay/amixer 程序运行真实子进程�
 
 未配置 Key 时，assistantd 仍保持运行，但请求会返回 `missing DoubaoVoice API key`。配置 `/etc/microduck/assistant.json` 或 `DOUBAO_VOICE_API_KEY` 后，再在 `/etc/default/duck-echo` 中设置 `ECHO_ASSISTANT=1` 并重启 `duck-echo` 与 `microduck-assistant`。不要为问答设置 `ECHO_ASSISTANT=1` 后再忘记配置凭据。
 
-`microduck-assistant.service` 与 `duck-echo` 联动启动和停止。播放回答时通过现有 `playback` 控制接口抑制收音，播放结束后约 250 ms 恢复，并清理旧音频。`assistant.json` 中的 `playback_gain` 控制问答播放幅度（当前鸭子设为 `0.25`），不改变系统音量或原生鸭叫。当前使用 DeepSeek `tide` 男声，并启用 `robot_effect`：55 Hz 环形调制、短梳状滤波、带通和轻失真；采用 10 bit、不重复采样以降低沙沙声。R3、Select、新问题或服务退出会取消当前 WebSocket 和播放。问答服务使用 `websockets 17.3`，不新增 Python 依赖。
+`microduck-assistant.service` 与 `duck-echo` 联动启动和停止。播放回答时通过现有 `playback` 控制接口抑制收音，播放结束后约 250 ms 恢复，并清理旧音频。`assistant.json` 中的 `playback_gain` 控制问答播放幅度（当前鸭子设为 `0.5`），不改变系统音量或原生鸭叫。当前使用 DeepSeek `tide` 男声，并启用 `robot_effect`。默认音效预设为 `robot`：46 Hz、深度 0.85 的环形调制，8 bit 量化 + 2 倍采样保持，3 ms 梳状滤波，220–4800 Hz 带通和轻失真，最后以 1.12 倍速率播放（音高和语速一起升高），刻意保留明显的机械感。`assistant.json` 新增两个可选项：`robot_preset` 取 `light`/`standard`/`robot`/`duckbot`/`heavy`，`voice_pitch` 覆盖预设的播放速率（0.75–1.6）。旧配置不写这两项时使用 `robot` 预设及其 1.12 倍速率。五个预设都已用 DeepSeek ASR 回测，识别文本与原始 TTS 一致。R3、Select、新问题或服务退出会取消当前 WebSocket 和播放。问答服务使用 `websockets 17.3`，不新增 Python 依赖。
+
+
+## 只读排障 Agent
+
+`microduck-analyzer.service` 提供整机状态和指定舵机的语音排障。云端模型只能选择固定白名单工具：`get_health`、`get_bus_status`、`get_service_status`、`get_servo_status`，以及唯一受控动作 `nudge_servo_and_restore`。不开放 Shell、任意文件写入或任意机器人 RPC。
+
+“转动 11 号舵机”等命令只在本机提取出的合法编号与工具参数一致时执行；一次只能操作一颗，整机策略停止且 15 颗全部卸力后才进入维护。默认转动约 5°，回读确认后恢复原始位置、卸力并交还主程序。相同命令在 60 秒内去重。否定命令、非法编号、多颗编号和编号不一致均不执行。
+
+语音可直接询问“电压正常吗”“哪颗舵机最热”“现在整机状态怎么样”“现在音量是多少”“音量调到 50%”和“当前连接的 WiFi 是哪一个”。当前鸭子使用 `robot_preset=light`、`voice_pitch=1.0`，以正常速度播放较清晰的轻电子音效。DeepSeek ASR、聊天和 TTS 均直连；TTS 显式使用 `proxy=None`，不读取环境代理。
+
+功能边界和实机验收记录见主仓库 `working-docs/duck-agent-functional-spec.md`。

@@ -1,0 +1,28 @@
+[Unit]
+Description=Microduck read-only analysis and guarded servo diagnostics
+After=network-online.target robotd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=radxa
+SupplementaryGroups=robot dialout
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONPATH=/opt/microduck/software/current/studio/deps:/opt/microduck/resources/asr-deps
+RuntimeDirectory=microduck-analyzer microduck-helper microduck-handover
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 /opt/microduck/software/current/duck-echo/analyzerd.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=8
+Nice=10
+CPUWeight=20
+MemoryMax=250M
+ProtectSystem=strict
+ReadWritePaths=/run/microduck-helper /run/microduck-handover
+ProtectHome=true
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
