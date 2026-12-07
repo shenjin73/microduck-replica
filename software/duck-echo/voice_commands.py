@@ -399,16 +399,17 @@ class _MotionSession:
 
 
 class PostureCommands:
-    """语音动作的统一执行器。持续移动与识别线程分离，新命令先停止旧移动。
+    """语音动作的统一执行器。持续移动与识别线程分离，前进可接入 TOF 避障，新命令先停止旧移动。
 
     类名沿用旧名字，避免动 import 和既有测试。
     """
     def __init__(self, robot, timeout=5, sleep=time.sleep,guard=updates_allowed,lease=motion_lease,
-                 clock=time.monotonic, sound_gap=0.55):
+                 clock=time.monotonic, sound_gap=0.55, avoidance=None):
         self.robot, self.timeout, self.sleep = robot, timeout, sleep
         self.guard,self.lease=guard,lease
         self.clock=clock
         self.sound_gap = sound_gap
+        self.avoidance = avoidance
         self._motion_lock = threading.Lock()
         self._motion = None
 
@@ -517,6 +518,8 @@ class PostureCommands:
 
     def close(self):
         self._stop_continuous()
+        if self.avoidance is not None:
+            self.avoidance.close()
 
     def _stop_continuous(self):
         with self._motion_lock:
@@ -539,7 +542,12 @@ class PostureCommands:
             while not session.cancel.is_set():
                 if not self.guard():
                     break
-                self.robot.notify('robot.move', params)
+                command_params = params
+                if session.command == 'forward' and self.avoidance is not None:
+                    action = self.avoidance.next_command()
+                    command_params = (dict(MOVE_PARAMS[action]) if action in MOVE_PARAMS
+                                      else {'vx': 0.0, 'vy': 0.0, 'vyaw': 0.0})
+                self.robot.notify('robot.move', command_params)
                 session.started.set()
                 now = self.clock()
                 if now >= next_state:
@@ -554,6 +562,8 @@ class PostureCommands:
         except (OSError, ValueError, RuntimeError) as error:
             session.error = str(error)
         finally:
+            if session.command == 'forward' and self.avoidance is not None:
+                self.avoidance.close()
             try:
                 self.robot.call('robot.stop')
             except (OSError, RuntimeError):

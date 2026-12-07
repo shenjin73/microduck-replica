@@ -18,12 +18,12 @@ class AssistantClient:
         self.thread = threading.Thread(target=self._run, name='assistant-client', daemon=True)
         self.thread.start()
 
-    def submit(self, pcm):
+    def submit(self, pcm, text=None):
         self.cancel()
         with self.condition:
             if self.closed:
                 return
-            self.queue = [pcm]
+            self.queue = [(pcm, text)]
             self.condition.notify_all()
 
     def cancel(self):
@@ -54,7 +54,7 @@ class AssistantClient:
                     self.condition.wait()
                 if self.closed:
                     return
-                pcm = self.queue.pop(0)
+                pcm, text = self.queue.pop(0)
                 self.last_error = None
             client = None
             try:
@@ -64,6 +64,8 @@ class AssistantClient:
                 with self.condition:
                     self.current = client
                 request = {'op': 'ask', 'pcm_b64': base64.b64encode(pcm).decode('ascii')}
+                if isinstance(text, str) and text.strip():
+                    request['text'] = text.strip()[:1000]
                 client.sendall((json.dumps(request, separators=(',', ':')) + '\n').encode())
                 stream = client.makefile('rb')
                 while True:

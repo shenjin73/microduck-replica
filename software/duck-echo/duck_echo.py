@@ -461,6 +461,7 @@ def main(argv=None):
     parser.add_argument('--voice-model', default='/opt/duck-echo/models/vosk-model-small-cn-0.22')
     parser.add_argument('--speech-deps', default='/opt/duck-echo/asr-deps')
     parser.add_argument('--control-socket', default='/run/duck-echo/control.sock')
+    parser.add_argument('--tof-socket', default='/run/tofd/tof.sock')
     args = parser.parse_args(argv)
     if not 0.75 <= args.pitch <= 1.6:
         parser.error('--pitch must be between 0.75 and 1.6')
@@ -482,6 +483,7 @@ def main(argv=None):
         audio = ContinuousAudio(audio)
     if args.action == 'daemon' and (args.voice_mode != 'off' or toggle_daemon or args.reply_mode == 'duck'):
         from speech_control import MandarinRecognizer, VoiceControl
+        from tof_avoidance import TofAvoidance
         from voice_commands import PostureCommands, RobotClient
         robot = RobotClient()
         sound_lengths = native_sound_durations()
@@ -493,7 +495,8 @@ def main(argv=None):
                 raw_cue, accepted, duration=sound_lengths['chirp' if accepted else 'inquire']+.1)
         audio.voice = VoiceControl(
             lambda: MandarinRecognizer(args.voice_model, args.speech_deps),
-            PostureCommands(robot), audio.play if args.reply_mode == 'echo' else lambda pcm: None,
+            PostureCommands(robot, avoidance=TofAvoidance(args.tof_socket)),
+            audio.play if args.reply_mode == 'echo' else lambda pcm: None,
             execute_commands=args.voice_mode == 'actions', cue=cue,
             recognize_speech=args.voice_mode != 'off')
     control_server = None

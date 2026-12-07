@@ -1,7 +1,18 @@
-"""Pure-Python version of robot_voice.py (no numpy/scipy).
+"""Pure-Python robot voice chain for 24 kHz mono s16le TTS output.
 
-Same effect chain, intended for the Zero 3W where numpy may not be installed.
-24 kHz mono s16le; process 20 ms blocks and keep state between blocks.
+DeepSeek TTS only returns natural speech, so the machine timbre is added after
+synthesis.  The chain runs on 20 ms blocks and keeps every filter/oscillator
+state, so it can sit between the TTS WebSocket and aplay without extra
+buffering.
+
+Chain: band-limit -> ring modulation -> bitcrush/sample-hold -> metallic comb
+-> band-limit -> saturation -> soft limiter.  All stages are cheap enough for
+an RK3566 at 24 kHz mono.
+
+Each preset also carries the playback `pitch` (aplay rate multiplier) that
+suits it: the effect runs at 24 kHz and the last step plays the same samples
+slightly faster, which raises pitch and speed together and makes the voice
+sound smaller and less human.
 """
 from __future__ import annotations
 
@@ -10,16 +21,30 @@ import math
 SR = 24000
 
 PRESETS = {
-    "light": dict(ring_hz=40.0, ring=0.28, bits=10, hold=1,
+    # bare electronic colour, still very intelligible
+    "light": dict(ring_hz=40.0, ring=0.30, bits=10, hold=1,
                   comb_ms=0.0, comb_fb=0.0, comb_mix=0.0,
-                  hp=120.0, lp=7000.0, drive=1.0, gain=1.5),
+                  hp=150.0, lp=6500.0, drive=1.1, gain=1.35, pitch=1.04),
+    # previous shipped default: gentle 55 Hz wobble, no real crunch
     "standard": dict(ring_hz=55.0, ring=0.55, bits=10, hold=1,
                      comb_ms=3.2, comb_fb=0.30, comb_mix=0.28,
-                     hp=200.0, lp=5500.0, drive=1.2, gain=1.0),
-    "heavy": dict(ring_hz=30.0, ring=0.70, bits=6, hold=3,
-                  comb_ms=4.1, comb_fb=0.42, comb_mix=0.34,
-                  hp=300.0, lp=4000.0, drive=2.1, gain=1.45),
+                     hp=200.0, lp=5500.0, drive=1.2, gain=1.0, pitch=1.08),
+    # default: obvious robot.  deep ring modulation + 8-bit crunch + short
+    # metallic comb, played ~1.6 semitones high
+    "robot": dict(ring_hz=46.0, ring=0.85, bits=8, hold=2,
+                  comb_ms=3.0, comb_fb=0.35, comb_mix=0.32,
+                  hp=220.0, lp=4800.0, drive=1.5, gain=1.15, pitch=1.12),
+    # smaller, squeakier machine duck: faster buzz, tighter band
+    "duckbot": dict(ring_hz=64.0, ring=0.90, bits=7, hold=2,
+                    comb_ms=2.4, comb_fb=0.32, comb_mix=0.30,
+                    hp=300.0, lp=4400.0, drive=1.6, gain=1.2, pitch=1.16),
+    # heavy Dalek-style
+    "heavy": dict(ring_hz=32.0, ring=1.0, bits=6, hold=3,
+                  comb_ms=4.0, comb_fb=0.42, comb_mix=0.34,
+                  hp=320.0, lp=3800.0, drive=2.0, gain=1.35, pitch=1.0),
 }
+
+DEFAULT_PRESET = "robot"
 
 
 class _OnePoleHP:
@@ -44,9 +69,11 @@ class _OnePoleLP:
 
 
 class RobotVoice:
-    def __init__(self, preset="standard", sr=SR):
+    def __init__(self, preset=DEFAULT_PRESET, sr=SR):
+        if preset not in PRESETS:
+            raise ValueError("unknown robot preset: %r" % (preset,))
         p = PRESETS[preset]
-        self.p, self.sr = p, sr
+        self.preset, self.p, self.sr = preset, p, sr
         self.hp1 = _OnePoleHP(sr, p["hp"])
         self.hp2 = _OnePoleHP(sr, p["hp"])
         self.lp1 = _OnePoleLP(sr, p["lp"])
@@ -110,13 +137,12 @@ class RobotVoice:
                 x = 1.0
             elif x < -1.0:
                 x = -1.0
-            v = int(x * 32767.0)
-            out[n:n + 2] = v.to_bytes(2, "little", signed=True)
+            out[n:n + 2] = int(x * 32767.0).to_bytes(2, "little", signed=True)
             n += 2
         return bytes(out[:n])
 
 
-def process_pcm(data, preset="standard", sr=SR):
+def process_pcm(data, preset=DEFAULT_PRESET, sr=SR):
     fx = RobotVoice(preset, sr)
     out = bytearray()
     block = int(sr * 0.02) * 2

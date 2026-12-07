@@ -269,7 +269,7 @@ class VoiceControl:
                     if commands or self.assistant is None:
                         self._echo(job)
                     else:
-                        self.assistant.submit(job[2])
+                        self.assistant.submit(job[2], text=result.get('text', ''))
                     self._record({'command': commands[-1] if commands else None,
                                   'shadow': not self.execute_commands})
                     continue

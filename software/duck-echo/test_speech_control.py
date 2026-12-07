@@ -36,11 +36,13 @@ class FakeExecutor:
 class FakeAssistant:
     def __init__(self):
         self.requests = []
+        self.texts = []
         self.cancelled = False
         self.closed = False
 
-    def submit(self, pcm):
+    def submit(self, pcm, text=None):
         self.requests.append(pcm)
+        self.texts.append(text)
 
     def cancel(self):
         self.cancelled = True
@@ -187,6 +189,7 @@ class SpeechTests(unittest.TestCase):
         control.submit(b'question')
         self.assertTrue(control.idle.wait(1))
         self.assertEqual(assistant.requests, [b'question'])
+        self.assertEqual(assistant.texts, ['为什么天空是蓝色的'])
         self.assertEqual(self.executor.commands, [])
         self.assertEqual(self.echoed, [])
         control.close()

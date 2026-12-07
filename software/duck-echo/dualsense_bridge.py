@@ -148,15 +148,27 @@ class FilteredController:
         self.unknown_dropped = 0
         self.non_neutral_dropped = 0
         self.buttons_seen = set()
+        self.signature = None
 
     def feed(self, report):
-        if mic_frame(report) is not None or (len(report) > 1 and report[0] == REPORT_ID and report[1] & 0x02):
+        if len(report) > 1 and report[0] == REPORT_ID and report[1] & 0x02:
             self.audio_dropped += 1
+            return False
+        if len(report) != 78 or not report or report[0] != REPORT_ID:
+            self.unknown_dropped += 1
+            return False
+        # Bluetooth DualSense reports arrive at roughly 700/s.  Between stick
+        # or button changes the state bytes repeat, and parsing them into a
+        # dict plus diffing the uinput events is the expensive part of this
+        # loop.  Compare the raw state bytes first and skip duplicates.
+        signature = bytes(report[2:12])
+        if signature == self.signature:
             return False
         state = parse_controller(report)
         if state is None:
             self.unknown_dropped += 1
             return False
+        self.signature = signature
         if self.neutral_only and not controller_neutral(state):
             self.non_neutral_dropped += 1
             return False
@@ -245,11 +257,18 @@ class PcmServer:
                 self._drop_client()
 
     def feed(self, mono):
+        with self.lock:
+            if self.client is None:
+                return
         samples = array.array('h')
         samples.frombytes(mono)
         if sys.byteorder != 'little':
             samples.byteswap()
-        stereo = array.array('h', (value for sample in samples for value in (sample, sample)))
+        # C-level slice assignment is much cheaper than a Python generator
+        # duplicating every sample for the stereo socket.
+        stereo = array.array('h', bytes(len(samples) * 4))
+        stereo[0::2] = samples
+        stereo[1::2] = samples
         if sys.byteorder != 'little':
             stereo.byteswap()
         with self.lock:

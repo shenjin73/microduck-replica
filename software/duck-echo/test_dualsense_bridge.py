@@ -84,6 +84,28 @@ class FilterTests(unittest.TestCase):
             'gamepad_buttons_seen': [],
         })
 
+    def test_repeated_controller_state_skips_device_write(self):
+        device = FakeDevice()
+        controller = bridge.FilteredController(device)
+        report = ordinary_report()
+        self.assertTrue(controller.feed(report))
+        self.assertFalse(controller.feed(bytes(report)))
+        self.assertEqual(len(device.states), 1)
+        self.assertEqual(controller.forwarded, 1)
+        self.assertEqual(controller.audio_dropped, 0)
+
+    def test_button_press_after_repeat_is_forwarded(self):
+        device = FakeDevice()
+        controller = bridge.FilteredController(device)
+        report = bytearray(ordinary_report())
+        self.assertTrue(controller.feed(report))
+        self.assertFalse(controller.feed(bytes(report)))
+        pressed = bytearray(report)
+        pressed[10] |= 0x80
+        self.assertTrue(controller.feed(pressed))
+        self.assertEqual(len(device.states), 2)
+        self.assertEqual(controller.buttons_seen, {'rs'})
+
     def test_neutral_only_drops_real_input_without_touching_device(self):
         device = FakeDevice()
         controller = bridge.FilteredController(device, neutral_only=True)
