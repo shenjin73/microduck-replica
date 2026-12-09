@@ -17,8 +17,17 @@ nmcli 都在 self.run_cmd 里；时间从 tick(now) 传进来，测试可以完�
   因此密码错了但 NetworkManager 很快报 disconnected 时，热点最快约 48 秒回来；
   如果它一直卡在 connecting，超过 120 秒就直接按没连上处理，约 121~123 秒
   （最长约 2 分 3 秒）开热点。wlan0 还没被 AIC8800 枚举出来时不开始计时。
+
+可选主备模式（设置 MICRODUCK_BACKUP_SSID 后启用）：
+- 每轮扫描主、备 SSID，主网络可见时优先连接，否则连接备用网络；
+- 每轮包含扫描和激活在内最多 20 秒，失败并清理后间隔 30 秒，最多 10 轮；
+- 第 10 轮失败后立即开热点，不再执行原来的 45/123 秒等待；
+- 超时后显式取消残留激活；关联并获得 IP、NetworkManager 报 activated 才算成功；
+- 已连接备用网络时每 30 秒检查一次主网络是否恢复；
+- MICRODUCK_PRIMARY_SSID 为空时只按备用网络重试。未配置备用 SSID 时保持上述原行为。
 """
 import json
+import math
 import os
 import re
 import signal
@@ -47,6 +56,12 @@ OFFLINE_MAX_S = CONNECTING_MAX_S + TICK_S
 HOTSPOT_IDLE_S = 300.0
 RETRY_S = 60.0
 STUDIO_CONNECTING_FRESH_S = 180.0
+
+PRIMARY_SSID = os.environ.get("MICRODUCK_PRIMARY_SSID", "")
+BACKUP_SSID = os.environ.get("MICRODUCK_BACKUP_SSID", "")
+BACKUP_MAX_ATTEMPTS = 10
+BACKUP_TIMEOUT_S = 20.0
+BACKUP_INTERVAL_S = 30.0
 
 CONNECTING_STATES = range(40, 91)
 
@@ -195,13 +210,21 @@ def _atomic_write(path, data, mode=0o644):
 
 class Netcheck:
     def __init__(self, root=DEFAULT_ROOT, *, run_cmd=None, now=None,
-                 log_stream=None, state_path=None, keyfile=None):
+                 log_stream=None, state_path=None, keyfile=None,
+                 primary_ssid=None, backup_ssid=None, backup_max_attempts=BACKUP_MAX_ATTEMPTS,
+                 backup_timeout=BACKUP_TIMEOUT_S, backup_interval=BACKUP_INTERVAL_S, monotonic=None):
         self.root = Path(root or "/")
         self.run_cmd = run_cmd
         self.now = now if now is not None else (lambda: time.time())
+        self.monotonic = monotonic if monotonic is not None else time.monotonic
         self.out = log_stream if log_stream is not None else sys.stdout
         self.state_path = Path(state_path) if state_path else self.path(STATE_REL)
         self.keyfile = Path(keyfile) if keyfile else self.path(HOTSPOT_KEYFILE_REL)
+        self.primary_ssid = PRIMARY_SSID if primary_ssid is None else primary_ssid
+        self.backup_ssid = BACKUP_SSID if backup_ssid is None else backup_ssid
+        self.backup_max_attempts = backup_max_attempts
+        self.backup_timeout = float(backup_timeout)
+        self.backup_interval = float(backup_interval)
 
         start = float(self.now())
         self.start_time = start
@@ -225,6 +248,10 @@ class Netcheck:
         self.write_count = 0
         self._last_error = None
         self._last_error_at = -9999.0
+        self.current_connection = ""
+        self.backup_attempts = 0
+        self.backup_next_at = start
+        self.primary_scan_at = None
         self._load_existing_state()
 
     def path(self, absolute):
@@ -275,9 +302,15 @@ class Netcheck:
         result = self._nmcli(["-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION",
                               "device", "show", DEVICE], 10)
         if result.returncode != 0:
+            self.current_connection = ""
             self._error("nmcli device show %s 失败（%s）：%s" %
                         (DEVICE, result.returncode, one_line(result.stderr or result.stdout)))
             return "unavailable"
+        self.current_connection = ""
+        for line in result.stdout.splitlines():
+            parts = terse_split(line, 1)
+            if len(parts) == 2 and parts[0] == "GENERAL.CONNECTION" and parts[1] != "--":
+                self.current_connection = parts[1].strip()
         return classify_device(result.stdout)
 
     def _enter_mode(self, mode, now):
@@ -355,6 +388,121 @@ class Netcheck:
         saved = self.saved_ssids()
         self.scan = parse_scan(result.stdout, saved)
         self.scan_at = float(now)
+        return True
+
+    # ---- 可选主备网络 ----
+
+    def _reset_backup(self, now):
+        self.backup_attempts = 0
+        self.backup_next_at = float(now)
+        self.primary_scan_at = None
+
+    def _ssid_visible(self, ssid):
+        return bool(ssid) and any(item.get("ssid") == ssid for item in self.scan)
+
+    def _operation_finished(self, now, started):
+        return float(now) + max(0.0, self.monotonic() - started)
+
+    def _cancel_activation(self, ssid):
+        result = self._nmcli(["connection", "down", "id", ssid], 10)
+        if result.returncode != 0:
+            self.log("取消残留激活失败（%s）：%s" %
+                     (ssid, one_line(result.stderr or result.stdout)))
+
+    def _activate_saved(self, ssid, deadline):
+        remaining = float(deadline) - self.monotonic()
+        if remaining <= 0:
+            self.log("连接 %s 超过 %d 秒总预算，取消本轮" % (ssid, int(self.backup_timeout)))
+            self._cancel_activation(ssid)
+            return False
+        wait_s = max(1, math.ceil(remaining))
+        result = self._nmcli(["-w", str(wait_s), "connection", "up", "id", ssid], wait_s + 2)
+        if result.returncode == 0 and self.read_raw_mode() == "wifi" and self.current_connection == ssid:
+            self.log("已连接 WiFi：%s" % self.current_connection)
+            return True
+        detail = one_line(result.stderr or result.stdout)
+        if result.returncode != 0:
+            self.log("连接 %s 失败（退出 %s）：%s" % (ssid, result.returncode, detail))
+        else:
+            self.log("连接 %s 的命令已返回，但未确认 activated" % ssid)
+        self._cancel_activation(ssid)
+        return False
+
+    def _retry_backup(self, now):
+        if self.mode == "hotspot" or self.prev_effective in ("hotspot", "studio"):
+            self._reset_backup(now)
+        if self.backup_attempts >= self.backup_max_attempts:
+            return False
+        self._enter_mode("none", now)
+        if now < self.backup_next_at:
+            self.prev_effective = "none"
+            return True
+
+        started = self.monotonic()
+        deadline = started + self.backup_timeout
+        self.scan_wifi(now)
+        target = self.primary_ssid if self._ssid_visible(self.primary_ssid) else self.backup_ssid
+        self.backup_attempts += 1
+        self.log("主备连接第 %d/%d 轮：%s（%s）" %
+                 (self.backup_attempts, self.backup_max_attempts, target,
+                  "扫描可见" if self._ssid_visible(target) else "当前扫描不可见"))
+        if self._activate_saved(target, deadline):
+            finished = self._operation_finished(now, started)
+            self._reset_backup(finished)
+            self._enter_mode("wifi", finished)
+            self.prev_effective = "wifi"
+            return True
+
+        finished = self._operation_finished(now, started)
+        self.backup_next_at = finished + self.backup_interval
+        self.prev_effective = "none"
+        if self.backup_attempts < self.backup_max_attempts:
+            self.log("本轮未连上，%d 秒后进行下一轮" % int(self.backup_interval))
+            return True
+        self.log("主备连接已连续失败 %d 轮，立即开启救援热点" % self.backup_max_attempts)
+        return False
+
+    def _backup_connecting(self, now):
+        if self.connecting_since is None:
+            self.connecting_since = float(now)
+        self._enter_mode("none", now)
+        if now - self.connecting_since < self.backup_timeout:
+            return "connecting"
+
+        target = self.current_connection or self.backup_ssid
+        self.log("连接 %s 超过 %d 秒，取消本轮激活" % (target, int(self.backup_timeout)))
+        started = self.monotonic()
+        self._cancel_activation(target)
+        self.backup_attempts += 1
+        self.backup_next_at = self._operation_finished(now, started) + self.backup_interval
+        self.connecting_since = None
+        self.prev_effective = "none"
+        if self.backup_attempts < self.backup_max_attempts:
+            return "connecting"
+        self.log("主备连接已连续失败 %d 轮，立即开启救援热点" % self.backup_max_attempts)
+        return "none"
+
+    def _prefer_primary(self, now):
+        if not self.primary_ssid or self.current_connection != self.backup_ssid:
+            self.primary_scan_at = None
+            return False
+        if self.primary_scan_at is not None and now - self.primary_scan_at < self.backup_interval:
+            return False
+        self.primary_scan_at = float(now)
+        if not self.scan_wifi(now) or not self._ssid_visible(self.primary_ssid):
+            return False
+
+        self.log("主网络 %s 已恢复，尝试从备用网络回切" % self.primary_ssid)
+        started = self.monotonic()
+        if self._activate_saved(self.primary_ssid, started + self.backup_timeout):
+            finished = self._operation_finished(now, started)
+            self._reset_backup(finished)
+            self._enter_mode("wifi", finished)
+            self.prev_effective = "wifi"
+        else:
+            finished = self._operation_finished(now, started)
+            self._enter_mode("none", finished)
+            self.prev_effective = "none"
         return True
 
     # ---- 热点 ----
@@ -507,6 +655,7 @@ class Netcheck:
         self._enter_mode("none", now)
         self.none_accum = 0.0
         self.prev_effective = "none"
+        self._reset_backup(now)
         self.last_tick = float(now)
         return True
 
@@ -618,6 +767,29 @@ class Netcheck:
         if (raw in ("none", "connecting") and now < self.force_hotspot_until
                 and self.mode == "hotspot"):
             raw = "hotspot"
+
+        if raw == "wifi" and self.backup_ssid:
+            self.backup_attempts = 0
+            self.backup_next_at = float(now)
+            if self._prefer_primary(now):
+                self._safe_write_state(self.now())
+                self.last_tick = self.now()
+                return self.mode
+
+        if raw == "connecting" and self.backup_ssid:
+            raw = self._backup_connecting(now)
+            if raw == "connecting":
+                self.prev_effective = "connecting"
+                self._safe_write_state(now)
+                self.last_tick = now
+                return self.mode
+
+        if raw == "none" and self.backup_ssid:
+            if self._retry_backup(now):
+                self._safe_write_state(self.now())
+                self.last_tick = self.now()
+                return self.mode
+            self.none_accum = NONE_NEED_S
 
         if raw in ("none", "connecting"):
             if self.offline_since is None:

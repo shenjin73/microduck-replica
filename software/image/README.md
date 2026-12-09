@@ -152,6 +152,21 @@ sh capture-payload.sh --clean-toml IN OUT    # robotd.toml 清理函数
 sh apply-rootfs.sh ROOT PAYLOAD ../studio ./overlay   # 在假目录树上试装（ROOT 不能是 /）
 ```
 
+## 可选主备 WiFi 重试
+
+默认不配置主备 SSID，保留“断网约 45 秒、反复连接约 123 秒后开救援热点”的原行为。需要主备策略时，在鸭子 `/etc/default/microduck-netcheck` 中配置 NetworkManager 已保存的两个 SSID：
+
+```sh
+MICRODUCK_PRIMARY_SSID="Home"
+MICRODUCK_BACKUP_SSID="Phone"
+```
+
+这里只写 SSID，不写密码；密码仍由 NetworkManager 保存。SSID 必须与连接 profile ID 一致，现有 `configd` 配网默认采用这种命名。修改后重启 `microduck-netcheck.service` 生效。
+
+启用后每轮先扫描，主网络可见就连接主网络，否则连接备用网络。扫描和激活共享 20 秒预算；失败并取消残留激活后等待 30 秒，最多 10 轮。第 10 轮失败后立即开启 `Microduck-xxxx`，不再额外等待 45 秒。只有 NetworkManager 确认目标连接已 activated 才算成功。已连接备用网络时每 30 秒检查一次主网络是否恢复；救援热点空闲 5 分钟关闭后开始新的主备重试周期。
+
+Studio 正在配网的窗口仍然优先，不会被主备重试打断；网卡尚未枚举时也不会盲目计数。
+
 ## 测试
 
 ```sh

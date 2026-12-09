@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""microduck-netcheck：45 秒规则、开热点前扫描、重试、热点空闲关断、net.json。"""
+"""microduck-netcheck：默认热点规则、主备重试、热点空闲关断、net.json。"""
 import importlib.machinery
 import importlib.util
 import io
@@ -66,6 +66,7 @@ class FakeNmcli:
         self.load_rc = 0
         self.load_registers = True
         self.up_sets_hotspot = True
+        self.saved_up_results = {}
 
     def __call__(self, args, timeout=None):
         args = list(args)
@@ -111,6 +112,14 @@ class FakeNmcli:
                           for name, kind in self.connections)
             return NC.Result(0, out, "")
         if args[:1] == ["nmcli"] and "connection" in args and "up" in args:
+            name = args[args.index("up") + 1]
+            if name == "id":
+                name = args[args.index("up") + 2]
+            if name != NC.HOTSPOT_NAME:
+                if name in self.saved_up_results:
+                    return self.saved_up_results[name]
+                self.device = ("wifi", name)
+                return NC.Result(0, self.up_stdout, self.up_stderr)
             if self.up_rc == 0:
                 if not any(name == NC.HOTSPOT_NAME for name, _ in self.connections):
                     return NC.Result(10, "", "unknown connection\n")
@@ -131,6 +140,11 @@ class FakeNmcli:
         return [call for call in self.calls if all(word in call[0] for word in words)]
 
 
+def up_calls(fake, name):
+    return [args for args, _timeout in fake.calls
+            if args[:1] == ["nmcli"] and "connection" in args and "up" in args and args[-1] == name]
+
+
 def make_root(tmp):
     root = Path(tmp)
     for rel in ["etc/NetworkManager/system-connections", "run/microduck", "var/log",
@@ -143,7 +157,7 @@ def make_root(tmp):
 
 
 class NetcheckTests(unittest.TestCase):
-    def make(self, fake=None, now=0.0):
+    def make(self, fake=None, now=0.0, **kwargs):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = make_root(tmp.name)
@@ -151,7 +165,8 @@ class NetcheckTests(unittest.TestCase):
             fake = FakeNmcli()
         fake.hotspot_keyfile = root / "etc/NetworkManager/system-connections/Microduck-Hotspot.nmconnection"
         log = io.StringIO()
-        nc = NC.Netcheck(root=root, run_cmd=fake, now=lambda: now, log_stream=log)
+        nc = NC.Netcheck(root=root, run_cmd=fake, now=lambda: now, log_stream=log,
+                         monotonic=lambda: 0.0, **kwargs)
         return root, fake, nc, log
 
     def test_44_seconds_does_not_open_45_does(self):
@@ -587,6 +602,146 @@ class NetcheckTests(unittest.TestCase):
         nc.tick(300)
         self.assertEqual(len(fake.calls_of("connection", "up")), 1,
                          "A recovered adapter must receive a new connection window")
+
+    def test_backup_invisible_retries_ten_times_before_hotspot(self):
+        root, fake, nc, log = self.make(primary_ssid="Home", backup_ssid="Phone")
+        fake.scan_out = "Other:50:WPA2\n"
+        fake.saved_up_results["Home"] = NC.Result(1, "", "not found\n")
+        fake.saved_up_results["Phone"] = NC.Result(1, "", "not found\n")
+        for now in (0, 29, 30):
+            nc.tick(now)
+        self.assertEqual(nc.backup_attempts, 2)
+        self.assertEqual(up_calls(fake, "Home"), [])
+        self.assertEqual(len(up_calls(fake, "Phone")), 2)
+        for now in range(60, 271, 30):
+            nc.tick(now)
+        self.assertEqual(nc.backup_attempts, 10)
+        self.assertEqual(nc.mode, "hotspot")
+        self.assertEqual(len(up_calls(fake, NC.HOTSPOT_NAME)), 1)
+        self.assertIn("第 10/10 轮", log.getvalue())
+        self.assertIn("当前扫描不可见", log.getvalue())
+
+    def test_backup_failure_waits_thirty_seconds_between_attempts(self):
+        root, fake, nc, log = self.make(backup_ssid="Phone")
+        fake.scan_out = "Phone:60:WPA2\n"
+        fake.saved_up_results["Phone"] = NC.Result(1, "", "failed\n")
+        nc.tick(0)
+        nc.tick(29)
+        self.assertEqual(len(up_calls(fake, "Phone")), 1)
+        nc.tick(30)
+        self.assertEqual(len(up_calls(fake, "Phone")), 2)
+        call, timeout = next((args, timeout) for args, timeout in fake.calls
+                             if args[:1] == ["nmcli"] and "up" in args and args[-1] == "Phone")
+        self.assertIn("20", call)
+        self.assertEqual(timeout, 22)
+
+    def test_backup_timeout_cancels_residual_activation(self):
+        root, fake, nc, log = self.make(backup_ssid="Phone")
+        fake.scan_out = "Phone:60:WPA2\n"
+        fake.saved_up_results["Phone"] = NC.Result(124, "", "timeout\n", timed_out=True)
+        nc.tick(0)
+        self.assertEqual(len(up_calls(fake, "Phone")), 1)
+        down = [args for args, _timeout in fake.calls
+                if args[:1] == ["nmcli"] and "connection" in args and "down" in args and args[-1] == "Phone"]
+        self.assertEqual(len(down), 1)
+        self.assertEqual(nc.backup_attempts, 1)
+        self.assertEqual(nc.backup_next_at, 30.0)
+
+    def test_tenth_visible_failure_opens_hotspot_without_extra_delay(self):
+        root, fake, nc, log = self.make(backup_ssid="Phone")
+        fake.scan_out = "Phone:60:WPA2\n"
+        fake.saved_up_results["Phone"] = NC.Result(1, "", "failed\n")
+        for now in range(0, 271, 30):
+            nc.tick(now)
+        self.assertEqual(len(up_calls(fake, "Phone")), 10)
+        self.assertEqual(nc.mode, "hotspot")
+        self.assertEqual(len(up_calls(fake, NC.HOTSPOT_NAME)), 1)
+        self.assertIn("连续失败 10 轮", log.getvalue())
+
+    def test_backup_exit_zero_requires_activated_target(self):
+        root, fake, nc, log = self.make(backup_ssid="Phone")
+        fake.scan_out = "Phone:60:WPA2\n"
+        fake.saved_up_results["Phone"] = NC.Result(0, "activated\n", "")
+        nc.tick(0)
+        self.assertEqual(nc.mode, "none")
+        self.assertEqual(nc.backup_attempts, 1)
+        self.assertEqual(len(fake.calls_of("connection", "down")), 1)
+
+    def test_backup_success_stops_retry_and_next_offline_starts_at_one(self):
+        root, fake, nc, log = self.make(backup_ssid="Phone")
+        fake.scan_out = "Phone:60:WPA2\n"
+        nc.tick(0)
+        self.assertEqual(nc.mode, "wifi")
+        self.assertEqual(nc.backup_attempts, 0)
+        self.assertEqual(up_calls(fake, NC.HOTSPOT_NAME), [])
+        fake.device = ("none", "")
+        fake.saved_up_results["Phone"] = NC.Result(1, "", "failed\n")
+        nc.tick(100)
+        self.assertEqual(nc.backup_attempts, 1)
+
+    def test_primary_visible_is_preferred_over_backup(self):
+        root, fake, nc, log = self.make(primary_ssid="Home", backup_ssid="Phone")
+        fake.scan_out = "Phone:70:WPA2\nHome:50:WPA2\n"
+        nc.tick(0)
+        self.assertEqual(len(up_calls(fake, "Home")), 1)
+        self.assertEqual(up_calls(fake, "Phone"), [])
+        self.assertEqual(fake.device, ("wifi", "Home"))
+
+    def test_primary_recovery_preempts_backup_after_scan_interval(self):
+        root, fake, nc, log = self.make(primary_ssid="Home", backup_ssid="Phone")
+        fake.device = ("wifi", "Phone")
+        fake.scan_out = "Phone:70:WPA2\n"
+        nc.tick(0)
+        nc.tick(29)
+        self.assertEqual(up_calls(fake, "Home"), [])
+        fake.scan_out = "Phone:70:WPA2\nHome:60:WPA2\n"
+        nc.tick(30)
+        self.assertEqual(len(up_calls(fake, "Home")), 1)
+        self.assertEqual(nc.mode, "wifi")
+        self.assertIn("主网络 Home 已恢复", log.getvalue())
+
+    def test_external_connecting_timeout_counts_and_cancels(self):
+        root, fake, nc, log = self.make(backup_ssid="Phone")
+        fake.device = ("connecting", "Phone")
+        fake.scan_out = "Phone:60:WPA2\n"
+        fake.saved_up_results["Phone"] = NC.Result(1, "", "failed\n")
+        nc.tick(0)
+        nc.tick(19)
+        self.assertEqual(nc.backup_attempts, 0)
+        nc.tick(20)
+        self.assertEqual(nc.backup_attempts, 1)
+        self.assertEqual(len(fake.calls_of("connection", "down")), 1)
+        fake.device = ("none", "")
+        nc.tick(49)
+        self.assertEqual(nc.backup_attempts, 1)
+        nc.tick(50)
+        self.assertEqual(nc.backup_attempts, 2)
+
+    def test_studio_window_pauses_backup_retry(self):
+        root, fake, nc, log = self.make(backup_ssid="Phone")
+        fake.scan_out = "Phone:60:WPA2\n"
+        fake.saved_up_results["Phone"] = NC.Result(1, "", "failed\n")
+        path = root / "run/microduck/studio-connecting.json"
+        path.write_text(json.dumps({"until": 100, "ssid": "Home"}), encoding="utf-8")
+        os.utime(path, (0, 0))
+        nc.tick(0)
+        nc.tick(99)
+        self.assertEqual(nc.backup_attempts, 0)
+        nc.tick(100)
+        self.assertEqual(nc.backup_attempts, 1)
+
+    def test_idle_hotspot_close_starts_a_fresh_backup_cycle(self):
+        root, fake, nc, log = self.make(backup_ssid="Phone")
+        fake.scan_out = "Phone:60:WPA2\n"
+        fake.saved_up_results["Phone"] = NC.Result(1, "", "failed\n")
+        for now in range(0, 271, 30):
+            nc.tick(now)
+        self.assertEqual(nc.mode, "hotspot")
+        nc.tick(570)
+        self.assertEqual(nc.mode, "none")
+        nc.tick(571)
+        self.assertEqual(nc.backup_attempts, 1)
+        self.assertEqual(len(up_calls(fake, "Phone")), 11)
 
 
 class HelperTests(unittest.TestCase):

@@ -5,6 +5,7 @@ Wants=NetworkManager.service
 [Service]
 Type=simple
 User=root
+EnvironmentFile=-/etc/default/microduck-netcheck
 ExecStart=/usr/local/sbin/microduck-netcheck
 Restart=always
 RestartSec=5
